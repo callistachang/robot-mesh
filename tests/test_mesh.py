@@ -28,14 +28,6 @@ def test_only_a_complete_nats_greeting_identifies_a_server(
     assert mesh.server_name(greeting) == name
 
 
-@pytest.fixture
-def port() -> int:
-    """Let the OS pick a free port so tests never touch a running demo or lab."""
-    with socket.socket() as s:
-        s.bind((mesh.HOST, 0))
-        return s.getsockname()[1]
-
-
 async def assert_accepts_clients(port: int) -> None:
     client = await nats.connect(f"nats://{mesh.HOST}:{port}", allow_reconnect=False)
     await client.close()
