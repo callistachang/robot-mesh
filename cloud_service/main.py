@@ -152,7 +152,9 @@ async def run() -> None:
 
 
 def main() -> None:
-    # `kill` and a closed terminal should clean up just like Ctrl+C.
+    # `kill` and a closed terminal should clean up just like Ctrl+C. A program that a
+    # script starts with `&` ignores Ctrl+C, so turn that back on first.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
     signal.signal(signal.SIGHUP, lambda *_: signal.raise_signal(signal.SIGINT))
     logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")

@@ -59,9 +59,10 @@ def launch(port: int, nats_ports: None) -> Iterator[Launch]:
 
 def wait_for(program: subprocess.Popen[str], text: str) -> None:
     """Read output until `text` appears. The fixture kills a program that hangs."""
-    assert program.stdout is not None
+    output = program.stdout or program.stderr
+    assert output is not None
     seen = []
-    for line in program.stdout:
+    for line in output:
         seen.append(line)
         if text in line:
             return
@@ -150,6 +151,25 @@ def test_ending_a_program_during_a_session_leaves_nothing_running(
         output, _ = programs[module].communicate(timeout=10)
         assert "Traceback" not in output and "internal error" not in output
     assert programs[leaving].returncode == 0
+
+
+def test_kill_works_on_a_program_started_in_the_background(port: int) -> None:
+    for module in "cloud_service.main", "robot.main":
+        program = subprocess.Popen(
+            [sys.executable, "-m", module],
+            env={**os.environ, "CLOUD_PORT": str(port)},
+            stderr=subprocess.PIPE,
+            text=True,
+            # What a script's `&` does to the programs it starts.
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN),
+        )
+        try:
+            wait_for(program, "[")  # running, so its handlers are in place
+            program.terminate()
+            assert program.wait(timeout=5) == 0
+        finally:
+            program.kill()
+            program.communicate()
 
 
 def test_programs_explain_a_refusal(launch: Launch) -> None:
