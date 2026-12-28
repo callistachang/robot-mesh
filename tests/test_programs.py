@@ -224,3 +224,27 @@ def test_a_frozen_operator_cannot_keep_the_robot_driving(launch: Launch) -> None
     finally:
         user.send_signal(signal.SIGCONT)
     assert user.wait(timeout=5) == 1  # it wakes up to a closed connection
+
+
+def test_benchmark_measures_a_real_robot_and_leaves_it_free(launch: Launch) -> None:
+    wait_for(launch("cloud_service.main"), "listening")
+    robot = launch("robot.main")
+    wait_for(robot, "registered")
+
+    for timeout, confirmed in ("2", 5), ("0", 0):  # with no patience, all time out
+        benchmark = launch(
+            "benchmarks.latency", BENCH_COMMANDS="5", BENCH_TIMEOUT=timeout
+        )
+        output, _ = benchmark.communicate(timeout=10)
+        assert "attempts   5" in output and f"confirmed  {confirmed}" in output
+        assert ("p95" in output) is (confirmed > 0)
+        assert benchmark.returncode == (0 if confirmed else 1)
+        wait_for(robot, "motors stopped")
+
+
+def test_benchmark_explains_a_missing_robot(launch: Launch) -> None:
+    wait_for(launch("cloud_service.main"), "listening")
+    benchmark = launch("benchmarks.latency")
+    output, _ = benchmark.communicate(timeout=10)
+    assert benchmark.returncode == 1
+    assert "no robot called r1" in output and "Traceback" not in output

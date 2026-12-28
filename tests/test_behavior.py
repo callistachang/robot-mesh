@@ -3,10 +3,12 @@
 The other test files cover the shell, with real sockets and processes.
 """
 
-from typing import Any
+import asyncio
+from typing import Any, cast
 
 import pytest
 
+from benchmarks.latency import Timer, percentile, report
 from cloud_service.core import robot_statuses, why_not_connect, why_not_register
 from cloud_service.player import process
 from cloud_service.session import Session
@@ -261,3 +263,42 @@ def test_a_mistyped_line_does_nothing_but_help(line: str) -> None:
 )
 def test_the_operator_is_told_what_happened(message: str, text: str) -> None:
     assert text in describe(decode(message))
+
+
+# What the benchmark reports
+
+
+@pytest.mark.parametrize(
+    "times, percent, expected",
+    [
+        ([float(n) for n in range(100, 0, -1)], 50, 50),  # sorted first
+        ([float(n) for n in range(1, 101)], 95, 95),
+        ([float(n) for n in range(1, 101)], 100, 100),
+        ([1, 2, 3], 50, 2),
+        ([7], 95, 7),
+    ],
+)
+def test_percentile_is_a_time_that_was_really_measured(
+    times: list[float], percent: int, expected: float
+) -> None:
+    assert percentile(times, percent) == expected
+
+
+def test_report_counts_timeouts_and_survives_having_no_times() -> None:
+    lines = report([1.0, 3.0], timeouts=2).splitlines()
+    assert "attempts   4" in lines and "timeouts   2" in lines
+    assert "ms" not in report([], timeouts=5)
+
+
+def test_a_late_answer_does_not_count_for_the_next_command() -> None:
+    timer = Timer("user", cast(Any, None))
+    timer.waiting_for = "bench-8"
+
+    def hear(event: str, command_id: str) -> bool:
+        status = encode("status", event=event, id=command_id).encode()
+        asyncio.run(timer.receive(cast(Any, None), "status", status))
+        return timer.arrived.is_set()
+
+    assert not hear("executed", "bench-7")
+    assert not hear("rejected", "bench-8")
+    assert hear("executed", "bench-8")

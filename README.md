@@ -110,6 +110,39 @@ Every topic starts with `robot/{robot_id}/`. Each program prints what it receive
 - We assume `state` is a temperature in Celsius. The simulator repeats eight fixed
   values from 25.5 to 31.5.
 
+## Benchmark
+
+This times how long a command takes from User to Robot and back. Start the cloud and
+a robot, disconnect any user, then run it in another terminal.
+
+```sh
+uv run python -m benchmarks.latency
+```
+
+| Result | 100 commands | 1000 commands |
+| --- | --- | --- |
+| Confirmed | 100 | 1000 |
+| Timeouts | 0 | 0 |
+| p50, the typical command | 0.33 ms | 0.30 ms |
+| p95, at least as fast as this 95% of the time | 0.47 ms | 0.35 ms |
+| Max, the slowest one | 0.49 ms | 0.42 ms |
+
+Measured on an Apple M2 with macOS 26.6, Python 3.12.8 and nats-server 2.15.4, with
+all three programs on that one computer. In eight runs of 100, p50 was between 0.32
+and 0.38 ms.
+
+- The clock starts just before User publishes `stop` and ends when Robot's `executed`
+  status arrives. Both readings come from the same clock, in the same program.
+- So this is a round trip that includes Robot carrying out the command. It is not the
+  delay in one direction.
+- Commands go one at a time, after 10 that aren't counted. Each has an ID, so a late
+  answer can't count for the wrong command. After 2 seconds it counts as a timeout.
+- There was no real network between the programs. Across computers, expect the
+  network's own round trip on top.
+
+`BENCH_COMMANDS` and `BENCH_TIMEOUT` change the number of commands and the timeout in
+seconds. `ROBOT_ID` picks the robot.
+
 ## Check
 
 ```sh
