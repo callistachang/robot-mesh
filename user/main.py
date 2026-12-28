@@ -5,6 +5,7 @@ import logging
 import os
 import signal
 import sys
+from contextlib import suppress
 from typing import Any
 
 import nats.errors
@@ -90,7 +91,11 @@ async def _take_commands(
             case Ask(message):
                 answered.clear()
                 await ws.send(message)
-                await answered.wait()
+                # Waiting keeps the output in order. But during a session a silent
+                # cloud must not keep the operator from typing `stop`.
+                patience = 1 if member.channel else None
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(answered.wait(), patience)
             case Drive(payload):
                 await _drive(member, payload)
             case Say(text) if text:

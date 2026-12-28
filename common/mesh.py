@@ -74,6 +74,12 @@ async def nats_server(
         args.append(f"--routes={seed}")
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+    # Have the servers ping each other every second. By default it takes NATS more than
+    # a minute to notice that a link went silent, and the robot would drive on.
+    config = LOG_DIR / f"{role}.conf"
+    config.write_text('ping_interval: "1s"\nping_max: 2\n')
+    args.append(f"--config={config}")
+
     with open(LOG_DIR / f"{role}.log", "ab") as log:
         # In its own process group, or Ctrl+C in the terminal would hit the server
         # directly and it would vanish before we are done with it.

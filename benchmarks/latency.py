@@ -8,6 +8,7 @@ import json
 import math
 import os
 import platform
+import signal
 import sys
 import time
 from dataclasses import dataclass, field
@@ -129,6 +130,10 @@ async def run() -> Timer:
 
 
 def main() -> None:
+    # `kill` should clean up just like Ctrl+C, as it does for the other programs.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
+    signal.signal(signal.SIGHUP, lambda *_: signal.raise_signal(signal.SIGINT))
     try:
         timer = asyncio.run(run())
     except KeyboardInterrupt:

@@ -194,6 +194,7 @@ again.
 | A server won't start, or a port is taken | It never answers with its own name |
 | A server dies | Its parent checks every second |
 | A server freezes or loses a peer | Two failed checks in a row, about 2 to 4 seconds |
+| A link between two servers goes silent, as when a cable is pulled | The servers ping each other every second, so within about 5 seconds |
 | The robot's sensor fails | Its error ends the session |
 | The robot freezes or drops off the network | No heartbeat for 6 seconds |
 | The user freezes or drops off the network | Unanswered pings, within about 6 seconds |

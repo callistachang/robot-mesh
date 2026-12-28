@@ -54,7 +54,7 @@ def launch(port: int, nats_ports: None) -> Iterator[Launch]:
             program.communicate(timeout=10)
         except subprocess.TimeoutExpired:
             program.kill()
-            program.communicate()
+            program.wait()
 
 
 def wait_for(program: subprocess.Popen[str], text: str) -> None:
@@ -176,6 +176,29 @@ def test_kill_works_on_a_program_started_in_the_background(port: int) -> None:
             program.communicate()
 
 
+def test_a_frozen_cloud_cannot_hold_up_a_stop(
+    launch: Launch, nats_ports: None
+) -> None:
+    cloud = launch("cloud_service.main", KEEPALIVE="30")  # so the session stays up
+    wait_for(cloud, "listening")
+    robot = launch("robot.main", KEEPALIVE="30")
+    wait_for(robot, "registered")
+    user = launch("user.main", KEEPALIVE="30")
+    type_line(user, "connect r1")
+    wait_for(user, "Connected to r1")
+    type_line(user, "forward")
+    wait_for(robot, "motors at 1.0")
+
+    cloud.send_signal(signal.SIGSTOP)
+    try:
+        type_line(user, "list")  # which will not be answered
+        type_line(user, "stop")
+        wait_for(robot, '"command": "stop"')
+        wait_for(robot, "motors at 0.0")
+    finally:
+        cloud.send_signal(signal.SIGCONT)
+
+
 def test_programs_explain_a_refusal(launch: Launch) -> None:
     wait_for(cloud := launch("cloud_service.main"), "listening")
     wait_for(launch("robot.main"), "registered")
@@ -252,3 +275,15 @@ def test_benchmark_explains_a_missing_robot(launch: Launch) -> None:
     output, _ = benchmark.communicate(timeout=10)
     assert benchmark.returncode == 1
     assert "no robot called r1" in output and "Traceback" not in output
+
+
+def test_kill_during_a_benchmark_leaves_nothing_running(launch: Launch) -> None:
+    wait_for(launch("cloud_service.main"), "listening")
+    robot = launch("robot.main")
+    wait_for(robot, "registered")
+    benchmark = launch("benchmarks.latency", BENCH_COMMANDS="1000000")
+    wait_for(robot, "motors at 0.0")
+    benchmark.terminate()
+    output, _ = benchmark.communicate(timeout=10)
+    assert benchmark.returncode == 1 and "stopped early" in output
+    wait_for(robot, "motors stopped")
