@@ -24,7 +24,7 @@ drop the `uv run` prefix below.
 
 ## Run
 
-Use one terminal for each program and start the cloud first.
+Use one terminal for each program.
 
 ```sh
 uv run python -m cloud_service.main
@@ -51,6 +51,8 @@ which can split your line on screen but doesn't change what is sent.
 | `ROBOT_ID` | robot | `r1` |
 | `HEARTBEAT_INTERVAL` | robot | `2` seconds |
 | `SENSOR_INTERVAL` | robot | `1` second |
+| `RECONNECT_DELAY` | robot | `2` seconds between attempts to reach the cloud |
+| `KEEPALIVE` | all | `2` seconds between connection checks |
 | `THRESHOLD` | cloud | `30`, readings from here up are `high` |
 | `NATS_BIN` | all | `nats-server` |
 | `NATS_LOG_DIR` | all | `logs`, one server log per role |
@@ -63,6 +65,30 @@ which can split your line on screen but doesn't change what is sent.
 | Client | 14222 | 14223 | 14224 |
 | Route, server to server | 16222 | 16223 | 16224 |
 | Monitor | 18222 | 18223 | 18224 |
+
+## When something breaks
+
+Any failure ends the whole session, so a partial triangle never looks healthy. The
+motors stop, every server is cleaned up, the user is told why, and `connect` works
+again.
+
+| What happens | How it is noticed |
+| --- | --- |
+| A server won't start, or a port is taken | It never answers with its own name |
+| A server dies | Its parent process is told at once |
+| A server freezes or loses a peer | Two failed checks in a row, one second apart |
+| Robot freezes or drops off the network | No heartbeat for 6 seconds |
+| User freezes or drops off the network | Unanswered WebSocket pings |
+| The cloud goes away | The connection closes. Robot keeps trying to reconnect |
+
+`kill`, `docker stop` and closing the terminal clean up just like Ctrl+C. Two cases
+are out of reach for the program itself.
+
+- **`kill -9`** leaves its NATS server running, and the next `connect` reports that a
+  port may be in use. Find the server with `pgrep -fl 'nats-server --name='` and stop
+  it by PID.
+- **A frozen Robot program** can't stop its own motors. A real robot needs a watchdog
+  in the motor controller.
 
 ## Topics
 

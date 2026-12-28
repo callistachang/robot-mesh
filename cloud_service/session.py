@@ -13,9 +13,10 @@ from cloud_service.core import Failed, Progress, Ready, Stopped
 from common import mesh
 from common.channel import FAILURES, Channel, open_channel
 from common.protocol import encode
+from common.tasks import until_first
 
 READY_TIMEOUT = 20.0  # longer than one member's own start and link timeouts
-STOP_TIMEOUT = 8.0  # longer than one member's own shutdown timeout
+STOP_TIMEOUT = 5.0  # longer than one member's own shutdown timeout
 
 log = logging.getLogger("cloud")
 
@@ -66,34 +67,32 @@ class Session:
                         )
                     )
                     await self._activate(channel)
-                    await self._ended
+                    await channel.while_healthy(self._until_ended())
                 finally:
                     await self._stop_members()
         except FAILURES as error:
             self.end(f"player failed, {error}")
         return await self._ended
 
+    async def _until_ended(self) -> None:
+        # Shielded, because cancelling this wait must not cancel the reason itself.
+        await asyncio.shield(self._ended)
+
+    async def _until_ready(self, channel: Channel) -> None:
+        await channel.wait_for_peers()
+        for ready in self._ready.values():
+            await ready.wait()
+
     async def _activate(self, channel: Channel) -> None:
         """Let everyone publish once all three sides can reach their receivers."""
-        linked = asyncio.gather(
-            channel.wait_for_peers(),
-            *(ready.wait() for ready in self._ready.values()),
-        )
         try:
-            await asyncio.wait(
-                {linked, self._ended},
-                timeout=READY_TIMEOUT,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if self._ended.done():
-                return
-            if not linked.done():
-                late = [role for role, ready in self._ready.items() if not ready.is_set()]
-                self.end(f"timed out waiting for {' and '.join(late)}")
-                return
-            linked.result()  # raises if Player could not reach its peers
-        finally:
-            linked.cancel()
+            async with asyncio.timeout(READY_TIMEOUT):
+                await until_first(self._until_ended(), self._until_ready(channel))
+        except TimeoutError:
+            late = [role for role, ready in self._ready.items() if not ready.is_set()]
+            self.end(f"timed out waiting for {' and '.join(late)}")
+        if self._ended.done():
+            return
         log.info("session %s active, all three servers are linked", self.id)
         await self._tell(encode("active", robot_id=self.robot_id))
         await channel.announce("joined")

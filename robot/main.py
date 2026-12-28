@@ -6,18 +6,20 @@ import os
 import sys
 from contextlib import suppress
 
-from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import ConnectionClosed, WebSocketException
+from websockets.asyncio.client import ClientConnection
+from websockets.exceptions import ConnectionClosed, InvalidURI, WebSocketException
 
 from common.channel import Channel
-from common.member import Member
+from common.member import Member, connect_to_cloud
 from common.protocol import ProtocolError, decode, encode
+from common.tasks import exit_cleanly_when_told_to
 from robot.core import Execute, Reject, decide
 from robot.simulator import FakeJetBot
 
 ROBOT_ID = os.getenv("ROBOT_ID", "r1")
 CLOUD_URL = os.getenv("CLOUD_URL", "ws://127.0.0.1:8000")
 HEARTBEAT_INTERVAL = float(os.getenv("HEARTBEAT_INTERVAL", "2"))  # seconds
+RECONNECT_DELAY = float(os.getenv("RECONNECT_DELAY", "2"))
 SENSOR_INTERVAL = float(os.getenv("SENSOR_INTERVAL", "1"))
 
 log = logging.getLogger("robot")
@@ -59,28 +61,52 @@ class RobotMember(Member):
 
 
 async def run(robot_id: str, cloud_url: str, jetbot: FakeJetBot) -> None:
-    async with connect(cloud_url) as ws:
-        await ws.send(encode("register", robot_id=robot_id))
-        reply = decode(await ws.recv())
-        if reply["type"] != "registered":
-            raise RegistrationError(reply.get("message", "registration refused"))
-        log.info("%s registered with %s", robot_id, cloud_url)
-
-        member = RobotMember(ws, jetbot)
-        heartbeats = asyncio.create_task(_send_heartbeats(ws))
+    """Stay registered with the cloud, reconnecting whenever that fails."""
+    welcomed = False
+    while True:
         try:
-            while True:
-                message = decode(await ws.recv())
-                match message["type"]:
-                    case "start":
-                        await member.start(message)
-                    case "stop":
-                        await member.stop(message)
-                    case "active":
-                        member.activate()
-        finally:
-            heartbeats.cancel()
-            await member.leave()
+            async with connect_to_cloud(cloud_url) as ws:
+                await _register(ws, robot_id)
+                log.info("%s registered with %s", robot_id, cloud_url)
+                welcomed = True
+                await _serve_sessions(ws, jetbot)
+        except InvalidURI:
+            raise  # trying again won't fix a typo
+        except RegistrationError as error:
+            if not welcomed:
+                raise
+            # The cloud may not have noticed yet that our old connection is gone.
+            problem: Exception = error
+        except (OSError, WebSocketException, ProtocolError) as error:
+            problem = error
+        log.warning("no cloud, %s, next try in %g s", problem, RECONNECT_DELAY)
+        await asyncio.sleep(RECONNECT_DELAY)
+
+
+async def _register(ws: ClientConnection, robot_id: str) -> None:
+    await ws.send(encode("register", robot_id=robot_id))
+    reply = decode(await ws.recv())
+    if reply["type"] != "registered":
+        raise RegistrationError(reply.get("message", "registration refused"))
+
+
+async def _serve_sessions(ws: ClientConnection, jetbot: FakeJetBot) -> None:
+    """Follow the cloud's instructions until the connection fails."""
+    member = RobotMember(ws, jetbot)
+    heartbeats = asyncio.create_task(_send_heartbeats(ws))
+    try:
+        while True:
+            message = decode(await ws.recv())
+            match message["type"]:
+                case "start":
+                    await member.start(message)
+                case "stop":
+                    await member.stop(message)
+                case "active":
+                    member.activate()
+    finally:
+        heartbeats.cancel()
+        await member.leave()
 
 
 async def _send_heartbeats(ws: ClientConnection) -> None:
@@ -91,6 +117,7 @@ async def _send_heartbeats(ws: ClientConnection) -> None:
 
 
 def main() -> None:
+    exit_cleanly_when_told_to()
     logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
     try:
         asyncio.run(run(ROBOT_ID, CLOUD_URL, FakeJetBot()))
@@ -98,8 +125,8 @@ def main() -> None:
         pass
     except RegistrationError as error:
         sys.exit(f"[robot] {error}")
-    except (OSError, WebSocketException, ProtocolError) as error:
-        sys.exit(f"[robot] lost or could not reach {CLOUD_URL}: {error}")
+    except InvalidURI as error:
+        sys.exit(f"[robot] {error}")
 
 
 if __name__ == "__main__":

@@ -7,11 +7,12 @@ import sys
 from typing import Any
 
 import nats.errors
-from websockets.asyncio.client import ClientConnection, connect
+from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import WebSocketException
 
-from common.member import Member
+from common.member import Member, connect_to_cloud
 from common.protocol import ProtocolError, decode
+from common.tasks import exit_cleanly_when_told_to, until_first
 from user.core import HELP, Ask, Drive, Quit, Say, describe, parse
 
 CLOUD_URL = os.getenv("CLOUD_URL", "ws://127.0.0.1:8000")
@@ -35,22 +36,16 @@ def watch_stdin() -> asyncio.StreamReader:
 
 
 async def run(cloud_url: str) -> None:
-    async with connect(cloud_url) as ws:
+    async with connect_to_cloud(cloud_url) as ws:
         print(f"Reached the cloud at {cloud_url}. {HELP}")
         member = Member("user", ws)
         answered = asyncio.Event()
-        # Listen while the operator types. Whichever finishes first ends the program.
-        listening = asyncio.create_task(_listen(ws, member, answered))
-        typing = asyncio.create_task(_take_commands(ws, member, answered))
         try:
-            done, _ = await asyncio.wait(
-                {listening, typing}, return_when=asyncio.FIRST_COMPLETED
+            # Listen while the operator types. Whichever ends first ends the program.
+            await until_first(
+                _listen(ws, member, answered), _take_commands(ws, member, answered)
             )
-            for task in done:
-                task.result()  # raises if the connection was lost
         finally:
-            listening.cancel()
-            typing.cancel()
             await member.leave()
 
 
@@ -102,6 +97,7 @@ async def _drive(member: Member, payload: dict[str, Any]) -> None:
 
 
 def main() -> None:
+    exit_cleanly_when_told_to()
     logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
     try:
         asyncio.run(run(CLOUD_URL))

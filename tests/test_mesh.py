@@ -88,6 +88,25 @@ def test_next_session_can_reuse_the_ports(
     asyncio.run(scenario())
 
 
+def test_interrupted_cleanup_still_kills_a_frozen_server(offset: int) -> None:
+    async def scenario() -> None:
+        frozen: asyncio.Future[Process] = asyncio.get_running_loop().create_future()
+
+        async def session() -> None:
+            async with mesh.nats_server("robot", "one") as child:
+                await freeze_server(child)
+                frozen.set_result(child)
+
+        task = asyncio.create_task(session())
+        child = await frozen
+        await asyncio.sleep(0.2)  # now waiting for it to exit politely
+        task.cancel()
+        await asyncio.wait({task}, timeout=1)
+        assert child.returncode == -signal.SIGKILL
+
+    asyncio.run(scenario())
+
+
 def test_never_adopts_another_nats_server(offset: int) -> None:
     async def scenario() -> None:
         async with mesh.nats_server("robot", "one"):
@@ -206,3 +225,21 @@ def test_a_server_that_nobody_listens_on_does_not_count(
         assert "player-s1" not in str(failure.value)
 
     asyncio.run(scenario())
+
+
+def test_one_missed_check_is_forgiven_but_two_in_a_row_are_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wanted = ["robot/r1/sensor", "robot/r1/status"]
+    peers = [
+        {"remote_name": f"{peer}-s1", "subscriptions_list": wanted}
+        for peer in ("player", "user")
+    ]
+    healthy, silent = json.dumps({"routes": peers}).encode(), b""
+    reports = [silent, healthy, silent, healthy, silent, silent]
+    monkeypatch.setattr(mesh, "HEALTH_INTERVAL", 0.01)
+    monkeypatch.setattr(mesh, "read_routez", lambda port: reports.pop(0))
+
+    with pytest.raises(mesh.ServerError, match="robot-s1 stopped answering"):
+        asyncio.run(mesh.until_unlinked("robot", "s1", "r1"))
+    assert reports == []

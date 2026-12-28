@@ -1,12 +1,18 @@
 """JSON messages exchanged with the cloud over WebSocket."""
 
 import json
+import os
 import re
 from typing import Any, TypeGuard
 
 # IDs become part of NATS subjects, where dots, spaces, `*` and `>` are special
 # and our own topics use `/` as the separator.
 ROBOT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+# WebSocket pings are answered by the library, so an unanswered one means the other
+# program is frozen or unreachable. Used as the interval between pings, the time to
+# wait for an answer, and the time to wait for a goodbye before hanging up.
+KEEPALIVE = float(os.getenv("KEEPALIVE", "2"))  # seconds
 
 
 class ProtocolError(ValueError):

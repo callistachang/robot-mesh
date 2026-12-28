@@ -125,8 +125,9 @@ def test_operator_drives_disconnects_and_connects_again(
 
 
 @pytest.mark.parametrize("leaving", ["user.main", "robot.main", "cloud_service.main"])
-def test_ctrl_c_during_a_session_leaves_nothing_running(
-    leaving: str, launch: Launch, offset: int
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_ending_a_program_during_a_session_leaves_nothing_running(
+    leaving: str, number: int, launch: Launch, offset: int
 ) -> None:
     programs = {}
     for module, text in (
@@ -142,7 +143,7 @@ def test_ctrl_c_during_a_session_leaves_nothing_running(
 
     order = [leaving, *(module for module in programs if module != leaving)]
     for module in order:
-        programs[module].send_signal(signal.SIGINT)
+        programs[module].send_signal(number)
     for module in order:
         output, _ = programs[module].communicate(timeout=10)
         assert "Traceback" not in output
@@ -158,9 +159,46 @@ def test_programs_explain_a_refusal(launch: Launch) -> None:
     assert cloud.poll() is None
 
 
-def test_programs_explain_a_missing_cloud(launch: Launch) -> None:
-    for module in ("robot.main", "user.main"):
-        program = launch(module)
+def test_user_and_robot_explain_what_they_cannot_reach(launch: Launch) -> None:
+    for module, env, complaint in (
+        ("user.main", {}, "could not reach ws://"),
+        ("robot.main", {"CLOUD_URL": "nonsense"}, "nonsense isn't a valid URI"),
+    ):
+        program = launch(module, **env)
         output, _ = program.communicate(timeout=5)
         assert program.returncode == 1
-        assert "could not reach ws://" in output and "Traceback" not in output
+        assert complaint in output and "Traceback" not in output
+
+
+def test_robot_waits_for_the_cloud_and_survives_its_restart(launch: Launch) -> None:
+    robot = launch("robot.main", RECONNECT_DELAY="0.2")
+    wait_for(robot, "no cloud")  # started first, so there is nobody to register with
+    for _ in range(2):
+        cloud = launch("cloud_service.main")
+        wait_for(robot, "registered")
+        user = launch("user.main")
+        type_line(user, "connect r1")
+        wait_for(user, "Connected to r1")
+        cloud.send_signal(signal.SIGINT)
+        wait_for(robot, "motors stopped")
+        wait_for(robot, "no cloud")
+        cloud.communicate(timeout=5)
+        user.communicate(timeout=5)
+
+
+def test_a_frozen_operator_cannot_keep_the_robot_driving(launch: Launch) -> None:
+    wait_for(launch("cloud_service.main", KEEPALIVE="0.3"), "listening")
+    robot = launch("robot.main")
+    wait_for(robot, "registered")
+    user = launch("user.main")
+    type_line(user, "connect r1")
+    wait_for(user, "Connected to r1")
+    type_line(user, "forward")
+    wait_for(robot, "motors at 1.0")
+
+    user.send_signal(signal.SIGSTOP)
+    try:
+        wait_for(robot, "motors stopped")
+    finally:
+        user.send_signal(signal.SIGCONT)
+    assert user.wait(timeout=5) == 1  # it wakes up to a closed connection

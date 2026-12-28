@@ -25,7 +25,8 @@ from cloud_service.core import (
     decide_robot,
 )
 from cloud_service.session import Session
-from common.protocol import encode
+from common.protocol import KEEPALIVE, encode
+from common.tasks import exit_cleanly_when_told_to
 
 HOST = os.getenv("CLOUD_BIND", "127.0.0.1")
 PORT = int(os.getenv("CLOUD_PORT", "8000"))
@@ -134,12 +135,20 @@ class Cloud:
 
 
 async def run() -> None:
-    async with serve(Cloud().handle, HOST, PORT) as server:
+    async with serve(
+        Cloud().handle,
+        HOST,
+        PORT,
+        ping_interval=KEEPALIVE,
+        ping_timeout=KEEPALIVE,
+        close_timeout=KEEPALIVE,
+    ) as server:
         log.info("listening on ws://%s:%d", HOST, PORT)
         await server.serve_forever()
 
 
 def main() -> None:
+    exit_cleanly_when_told_to()
     logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
     logging.getLogger("websockets").setLevel(logging.WARNING)
     try:

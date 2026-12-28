@@ -5,11 +5,20 @@ import logging
 from contextlib import suppress
 from typing import Any
 
-from websockets.asyncio.client import ClientConnection
+from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
 from common.channel import FAILURES, Channel, open_channel
-from common.protocol import encode
+from common.protocol import KEEPALIVE, encode
+
+
+def connect_to_cloud(url: str) -> connect:
+    return connect(
+        url,
+        ping_interval=KEEPALIVE,
+        ping_timeout=KEEPALIVE,
+        close_timeout=KEEPALIVE,
+    )
 
 
 class Member:
@@ -34,7 +43,7 @@ class Member:
         await asyncio.Event().wait()
 
     def finish(self) -> None:
-        """Always called at the end, once no more messages can arrive."""
+        """Always called at the end. No message reaches `receive` after this."""
 
     async def start(self, message: dict[str, Any]) -> None:
         """Join in the background, so the caller can go on reading messages."""
@@ -61,11 +70,7 @@ class Member:
     async def _take_part(self, session: str, robot_id: str, seed: str) -> None:
         with suppress(ConnectionClosed):  # the reader sees this too and ends
             try:
-                try:
-                    await self._hold_channel(session, robot_id, seed)
-                finally:
-                    self.channel = None
-                    self.finish()
+                await self._hold_channel(session, robot_id, seed)
             except FAILURES as error:
                 failed = encode("failed", session=session, reason=str(error))
                 await self._ws.send(failed)
@@ -74,10 +79,19 @@ class Member:
         async with open_channel(
             self._role, session, robot_id, self.receive, seed
         ) as channel:
-            await channel.wait_for_peers()
-            self._log.info("linked to both peers in session %s", session)
-            self.channel = channel
-            await self._ws.send(encode("ready", session=session))
-            await self._active.wait()
-            await channel.announce("joined")
-            await self.work(channel)
+            try:
+                await channel.wait_for_peers()
+                self._log.info("linked to both peers in session %s", session)
+                self.channel = channel
+                await self._ws.send(encode("ready", session=session))
+                await channel.while_healthy(self._play(channel))
+            finally:
+                # First of all, because shutting down the server can take a while.
+                channel.open = False
+                self.channel = None
+                self.finish()
+
+    async def _play(self, channel: Channel) -> None:
+        await self._active.wait()
+        await channel.announce("joined")
+        await self.work(channel)
