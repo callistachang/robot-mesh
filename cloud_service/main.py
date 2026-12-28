@@ -1,4 +1,8 @@
-"""Connect robots and users, and run at most one session between them."""
+"""Connect robots and users, and run at most one session between them.
+
+Assumption: Player starts when a user connects (section 4.3 of the brief), not when
+the robot starts, as its overview suggests.
+"""
 
 import asyncio
 import logging

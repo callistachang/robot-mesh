@@ -34,6 +34,7 @@ class Channel:
         await mesh.watch(self.server, self.role, self.session, self.robot_id)
 
     async def publish(self, topic: str, payload: dict[str, Any]) -> None:
+        """Send to everyone connected now. Nothing is stored or sent again."""
         subject = f"robot/{self.robot_id}/{topic}"
         await self.client.publish(subject, json.dumps(payload).encode())
 

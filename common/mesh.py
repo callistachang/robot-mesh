@@ -37,7 +37,8 @@ PORTS = {
     "user": Ports(14224, 16224, 18224),
 }
 
-# What each role subscribes to. Player only watches commands, Robot executes them.
+# What each role subscribes to. Assumption: section 6.3 of the brief wants Player to
+# receive commands too, so it does, but only Robot executes them.
 TOPICS = {
     "player": ["sensor", "command", "status"],
     "robot": ["command", "status"],
