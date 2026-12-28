@@ -4,23 +4,27 @@ The `offset` fixture also fails a test that leaves any of its ports in use.
 """
 
 import asyncio
+import json
 import os
 import signal
 import socket
 from asyncio.subprocess import Process
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import astuple
+from typing import Any
 
 import nats
 import pytest
 
+import cloud_service.player
 from common import mesh
+from common.channel import Channel, open_channel
 from common.topology import ports_for
 
 
 async def assert_accepts_clients(role: str) -> None:
-    port = ports_for(role, mesh.PORT_OFFSET).client
-    client = await nats.connect(f"nats://{mesh.HOST}:{port}", allow_reconnect=False)
+    client = await nats.connect(mesh.client_url(role), allow_reconnect=False)
     await client.close()
 
 
@@ -114,31 +118,91 @@ def test_any_taken_port_is_a_startup_error(
         asyncio.run(scenario())
 
 
-def test_robot_and_user_find_each_other_through_player(offset: int) -> None:
+# Three servers
+
+
+class Recorder:
+    """Keeps what one role receives, in order, by topic."""
+
+    def __init__(self) -> None:
+        self.received: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    async def receive(self, channel: Channel, topic: str, data: bytes) -> None:
+        self.received[topic].append(json.loads(data))
+
+
+async def eventually(condition: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+def test_every_subscriber_gets_every_message_from_the_very_first(offset: int) -> None:
     async def scenario() -> None:
-        seed = mesh.player_route()
-        async with (
-            mesh.nats_server("player", "s1"),
-            mesh.nats_server("robot", "s1", seed),
-            mesh.nats_server("user", "s1", seed),
-        ):
-            for role in "player", "robot", "user":
-                await mesh.wait_for_peers(role, "s1")
+        robot, player, user = Recorder(), Recorder(), Recorder()
+
+        async def play(channel: Channel, topic: str, data: bytes) -> None:
+            await player.receive(channel, topic, data)
+            await cloud_service.player.receive(channel, topic, data)
+
+        async with open_channel("player", "s1", "r1", play) as from_player:
+            seed = mesh.player_route()
+            async with (
+                open_channel("robot", "s1", "r1", robot.receive, seed) as from_robot,
+                open_channel("user", "s1", "r1", user.receive, seed) as from_user,
+            ):
+                channels = from_player, from_robot, from_user
+                await asyncio.gather(*(c.wait_for_peers() for c in channels))
+
+                # No pause here. Being ready has to mean nothing gets lost.
+                readings = [{"state": number} for number in range(200)]
+                command = {"command": "stop", "state": 1}  # still not a reading
+                for reading in readings:
+                    await from_robot.publish("sensor", reading)
+                await from_user.publish("command", command)
+                for channel in channels:
+                    await channel.announce("joined")
+
+                roles = robot, player, user
+                await eventually(lambda: len(user.received["processed"]) >= 200)
+                await eventually(
+                    lambda: all(len(r.received["status"]) >= 3 for r in roles)
+                )
+                await eventually(lambda: bool(robot.received["command"]))
+                await asyncio.sleep(0.1)  # long enough for a duplicate to show up
+
+                assert player.received["sensor"] == readings
+                assert user.received["sensor"] == readings
+                assert [r["state"] for r in user.received["processed"]] == [*range(200)]
+                assert robot.received["command"] == [command]
+                assert player.received["command"] == [command]
+                for role in roles:
+                    sources = sorted(s["source"] for s in role.received["status"])
+                    assert sources == ["player", "robot", "user"]
+                # and nobody hears what the brief doesn't send them
+                assert set(robot.received) == {"command", "status"}
+                assert set(player.received) == {"sensor", "command", "status"}
+                assert set(user.received) == {"sensor", "processed", "status"}
 
     asyncio.run(scenario())
 
 
-def test_an_incomplete_triangle_names_who_is_missing(
+def test_a_server_that_nobody_listens_on_does_not_count(
     offset: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(mesh, "LINK_TIMEOUT", 1)
 
     async def scenario() -> None:
-        async with (
-            mesh.nats_server("player", "s1"),
-            mesh.nats_server("robot", "s1", mesh.player_route()),
-        ):
-            with pytest.raises(mesh.ServerError, match="no link to user-s1$"):
-                await mesh.wait_for_peers("robot", "s1")
+        ignore = Recorder().receive
+        async with open_channel("player", "s1", "r1", ignore):
+            seed = mesh.player_route()
+            async with (
+                open_channel("robot", "s1", "r1", ignore, seed) as robot,
+                mesh.nats_server("user", "s1", seed),  # linked, but not subscribed
+            ):
+                with pytest.raises(mesh.ServerError) as failure:
+                    await robot.wait_for_peers()
+        assert "user-s1 on robot/r1/sensor" in str(failure.value)
+        assert "player-s1" not in str(failure.value)
 
     asyncio.run(scenario())

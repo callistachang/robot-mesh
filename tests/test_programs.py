@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 import pytest
 
 from common import mesh
-from common.topology import PORTS, linked_peers, ports_for
+from common.topology import PORTS, peer_subscriptions, ports_for
 
 Launch = Callable[..., subprocess.Popen[str]]
 
@@ -79,7 +79,7 @@ def links(offset: int) -> dict[str, set[str]]:
     """Ask each server directly who it is linked to, by role."""
     reports = {r: mesh.read_routez(ports_for(r, offset).monitor) for r in PORTS}
     return {
-        role: {name.split("-")[0] for name in linked_peers(report)}
+        role: {name.split("-")[0] for name in peer_subscriptions(report)}
         for role, report in reports.items()
     }
 
@@ -92,7 +92,7 @@ TRIANGLE = {
 NOTHING = {"player": set(), "robot": set(), "user": set()}
 
 
-def test_operator_connects_disconnects_and_connects_again(
+def test_operator_drives_disconnects_and_connects_again(
     launch: Launch, offset: int
 ) -> None:
     cloud = launch("cloud_service.main")
@@ -108,6 +108,15 @@ def test_operator_connects_disconnects_and_connects_again(
         type_line(user, "connect r1")
         wait_for(user, "Connected to r1")
         assert links(offset) == TRIANGLE
+
+        wait_for(user, 'robot/r1/sensor {"state": ')
+        wait_for(user, 'robot/r1/processed {"state": ')
+        for command, speed in ("forward", 1.0), ("stop", 0.0):
+            type_line(user, command)
+            wait_for(cloud, f'[player] robot/r1/command {{"command": "{command}"}}')
+            wait_for(robot, f"motors at {speed}")
+            wait_for(user, f'"event": "executed", "command": "{command}"')
+
         type_line(user, "disconnect")
         wait_for(user, "Session over, user disconnected")
 

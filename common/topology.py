@@ -29,10 +29,6 @@ def name_for(role: str, session: str) -> str:
     return f"{role}-{session}"
 
 
-def peers_of(role: str, session: str) -> set[str]:
-    return {name_for(other, session) for other in PORTS if other != role}
-
-
 def server_name(greeting: bytes) -> str | None:
     """Name in the `INFO {...}` line NATS sends on connect, None if it isn't one."""
     kind, _, body = greeting.partition(b" ")
@@ -44,10 +40,19 @@ def server_name(greeting: bytes) -> str | None:
         return None
 
 
-def linked_peers(routez: bytes) -> set[str]:
-    """Distinct servers in a /routez report. NATS opens several sockets to each."""
+def peer_subscriptions(routez: bytes) -> dict[str, set[str]]:
+    """Subjects each linked server wants, from a /routez report.
+
+    NATS opens several sockets to each peer and lists the subjects on one of them,
+    so entries with the same name are merged.
+    """
     try:
         routes = json.loads(routez).get("routes") or []
     except ValueError:
-        return set()
-    return {route["remote_name"] for route in routes if "remote_name" in route}
+        return {}
+    peers: dict[str, set[str]] = {}
+    for route in routes:
+        if "remote_name" in route:
+            subjects = peers.setdefault(route["remote_name"], set())
+            subjects.update(route.get("subscriptions_list") or [])
+    return peers

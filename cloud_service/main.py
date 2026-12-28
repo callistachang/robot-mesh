@@ -140,7 +140,7 @@ async def run() -> None:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="[cloud] %(message)s")
+    logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
     logging.getLogger("websockets").setLevel(logging.WARNING)
     try:
         asyncio.run(run())

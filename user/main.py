@@ -1,16 +1,18 @@
-"""Interactive client for finding a robot and joining a session with it."""
+"""Interactive client for finding, watching and driving a robot."""
 
 import asyncio
 import logging
 import os
 import sys
+from typing import Any
 
+import nats.errors
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
 from common.member import Member
 from common.protocol import ProtocolError, decode
-from user.core import HELP, describe, to_request
+from user.core import HELP, Ask, Drive, Quit, Say, describe, parse
 
 CLOUD_URL = os.getenv("CLOUD_URL", "ws://127.0.0.1:8000")
 
@@ -39,7 +41,7 @@ async def run(cloud_url: str) -> None:
         answered = asyncio.Event()
         # Listen while the operator types. Whichever finishes first ends the program.
         listening = asyncio.create_task(_listen(ws, member, answered))
-        typing = asyncio.create_task(_take_commands(ws, answered))
+        typing = asyncio.create_task(_take_commands(ws, member, answered))
         try:
             done, _ = await asyncio.wait(
                 {listening, typing}, return_when=asyncio.FIRST_COMPLETED
@@ -63,27 +65,44 @@ async def _listen(
             case "stop":
                 await member.stop(message)
             case _:
+                if message["type"] == "active":
+                    member.activate()
                 print(describe(message), flush=True)
                 answered.set()
 
 
-async def _take_commands(ws: ClientConnection, answered: asyncio.Event) -> None:
+async def _take_commands(
+    ws: ClientConnection, member: Member, answered: asyncio.Event
+) -> None:
     lines = watch_stdin()
     while True:
         print("> ", end="", flush=True)
-        line = (await lines.readline()).decode(errors="replace")
-        if not line or line.split() == ["quit"]:  # no line at all means Ctrl+D
-            return
-        if request := to_request(line):
-            answered.clear()
-            await ws.send(request)
-            await answered.wait()
-        elif line.strip():
-            print(f"Unknown command. {HELP}")
+        line = await lines.readline()
+        match parse(line.decode(errors="replace")):
+            case Quit():
+                return
+            case Ask(message):
+                answered.clear()
+                await ws.send(message)
+                await answered.wait()
+            case Drive(payload):
+                await _drive(member, payload)
+            case Say(text) if text:
+                print(text)
+
+
+async def _drive(member: Member, payload: dict[str, Any]) -> None:
+    if member.channel is None:
+        print("Error, connect to a robot first.")
+        return
+    try:
+        await member.channel.publish("command", payload)
+    except nats.errors.Error as error:
+        print(f"Error, the command was not sent, {error}.")
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="[user] %(message)s")
+    logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
     try:
         asyncio.run(run(CLOUD_URL))
     except KeyboardInterrupt:

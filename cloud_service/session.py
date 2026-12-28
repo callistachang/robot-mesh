@@ -8,8 +8,10 @@ from contextlib import suppress
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed
 
+from cloud_service import player
 from cloud_service.core import Failed, Progress, Ready, Stopped
 from common import mesh
+from common.channel import FAILURES, Channel, open_channel
 from common.protocol import encode
 
 READY_TIMEOUT = 20.0  # longer than one member's own start and link timeouts
@@ -51,22 +53,30 @@ class Session:
     async def run(self) -> str:
         """Hold the triangle together until something ends it, and say what did."""
         try:
-            async with mesh.nats_server("player", self.id):
+            async with open_channel(
+                "player", self.id, self.robot_id, player.receive
+            ) as channel:
                 try:
-                    seed = mesh.player_route()
-                    await self._tell(encode("start", session=self.id, seed=seed))
-                    await self._wait_until_linked()
+                    await self._tell(
+                        encode(
+                            "start",
+                            session=self.id,
+                            robot_id=self.robot_id,
+                            seed=mesh.player_route(),
+                        )
+                    )
+                    await self._activate(channel)
                     await self._ended
                 finally:
                     await self._stop_members()
-        except (OSError, mesh.ServerError) as error:
+        except FAILURES as error:
             self.end(f"player failed, {error}")
         return await self._ended
 
-    async def _wait_until_linked(self) -> None:
-        """Announce the session once all three sides confirm their links."""
+    async def _activate(self, channel: Channel) -> None:
+        """Let everyone publish once all three sides can reach their receivers."""
         linked = asyncio.gather(
-            mesh.wait_for_peers("player", self.id),
+            channel.wait_for_peers(),
             *(ready.wait() for ready in self._ready.values()),
         )
         try:
@@ -86,6 +96,7 @@ class Session:
             linked.cancel()
         log.info("session %s active, all three servers are linked", self.id)
         await self._tell(encode("active", robot_id=self.robot_id))
+        await channel.announce("joined")
 
     async def _stop_members(self) -> None:
         """Have the others stop their servers. Only they can signal them."""

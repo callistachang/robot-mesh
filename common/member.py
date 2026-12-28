@@ -8,25 +8,44 @@ from typing import Any
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 
-from common import mesh
+from common.channel import FAILURES, Channel, open_channel
 from common.protocol import encode
-from common.topology import peers_of
 
 
 class Member:
-    """Runs this process's NATS server while the cloud wants it running."""
+    """Holds this process's channel open while the cloud wants it open.
+
+    A role overrides `receive`, `work` and `finish` to add its own behaviour.
+    """
 
     def __init__(self, role: str, ws: ClientConnection) -> None:
+        self.channel: Channel | None = None  # set while the mesh is usable
         self._role = role
         self._ws = ws
         self._log = logging.getLogger(role)
+        self._active = asyncio.Event()
         self._part: asyncio.Task[None] | None = None
+
+    async def receive(self, channel: Channel, topic: str, data: bytes) -> None:
+        """React to a message. It has already been logged."""
+
+    async def work(self, channel: Channel) -> None:
+        """Run while the session is active, until cancelled."""
+        await asyncio.Event().wait()
+
+    def finish(self) -> None:
+        """Always called at the end, once no more messages can arrive."""
 
     async def start(self, message: dict[str, Any]) -> None:
         """Join in the background, so the caller can go on reading messages."""
         await self.leave()
-        part = self._take_part(message["session"], message["seed"])
+        self._active = asyncio.Event()
+        part = self._take_part(message["session"], message["robot_id"], message["seed"])
         self._part = asyncio.create_task(part, name=f"{self._role} session")
+
+    def activate(self) -> None:
+        """Everyone is ready, so publishing may begin."""
+        self._active.set()
 
     async def stop(self, message: dict[str, Any]) -> None:
         await self.leave()
@@ -39,15 +58,26 @@ class Member:
             await asyncio.wait({self._part})
             self._part = None
 
-    async def _take_part(self, session: str, seed: str) -> None:
+    async def _take_part(self, session: str, robot_id: str, seed: str) -> None:
         with suppress(ConnectionClosed):  # the reader sees this too and ends
             try:
-                async with mesh.nats_server(self._role, session, seed):
-                    await mesh.wait_for_peers(self._role, session)
-                    peers = " and ".join(sorted(peers_of(self._role, session)))
-                    self._log.info("linked to %s", peers)
-                    await self._ws.send(encode("ready", session=session))
-                    await asyncio.Event().wait()  # hold until cancelled
-            except (OSError, mesh.ServerError) as error:
+                try:
+                    await self._hold_channel(session, robot_id, seed)
+                finally:
+                    self.channel = None
+                    self.finish()
+            except FAILURES as error:
                 failed = encode("failed", session=session, reason=str(error))
                 await self._ws.send(failed)
+
+    async def _hold_channel(self, session: str, robot_id: str, seed: str) -> None:
+        async with open_channel(
+            self._role, session, robot_id, self.receive, seed
+        ) as channel:
+            await channel.wait_for_peers()
+            self._log.info("linked to both peers in session %s", session)
+            self.channel = channel
+            await self._ws.send(encode("ready", session=session))
+            await self._active.wait()
+            await channel.announce("joined")
+            await self.work(channel)

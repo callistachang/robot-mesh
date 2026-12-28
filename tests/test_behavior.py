@@ -7,7 +7,6 @@ import json
 
 import pytest
 
-import user.core
 from cloud_service.core import (
     Admit,
     Close,
@@ -24,8 +23,13 @@ from cloud_service.core import (
     decide,
     decide_robot,
 )
+from cloud_service.player import process
 from common.protocol import ProtocolError, decode, encode, is_robot_id
-from common.topology import linked_peers, peers_of, server_name
+from common.topics import missing
+from common.topology import peer_subscriptions, server_name
+from robot.core import Execute, Reject
+from robot.core import decide as decide_command
+from user.core import HELP, Ask, Drive, Quit, Say, describe, parse
 
 # Messages
 
@@ -80,24 +84,106 @@ def test_only_a_complete_nats_greeting_identifies_a_server(
     assert server_name(greeting) == name
 
 
-def routez(*remote_names: str) -> bytes:
-    return json.dumps({"routes": [{"remote_name": n} for n in remote_names]}).encode()
+# Knowing when it is safe to publish
+
+
+def routez(**wanted: list[str] | None) -> bytes:
+    """A /routez report, with each peer named like player_s1."""
+    routes = [
+        {"remote_name": name.replace("_", "-"), "subscriptions_list": subjects}
+        for name, subjects in wanted.items()
+    ]
+    return json.dumps({"routes": routes}).encode()
+
+
+SENSOR, STATUS = "robot/r1/sensor", "robot/r1/status"
 
 
 @pytest.mark.parametrize(
-    "report, linked",
+    "report, absent",
     [
-        (routez("player-s1", "user-s1"), True),
-        (routez("player-s1", "player-s1", "player-s1"), False),  # sockets, not peers
-        (routez("player-s1", "user-s0"), False),  # left over from another session
-        (b'{"routes": null}', False),
-        (b"", False),  # the monitor did not answer
+        (routez(player_s1=[SENSOR, STATUS], user_s1=[STATUS, SENSOR, "other"]), []),
+        (routez(player_s1=[SENSOR, STATUS]), ["user-s1"]),
+        (
+            routez(player_s1=[SENSOR, STATUS], user_s1=[STATUS]),
+            ["user-s1 on robot/r1/sensor"],
+        ),
+        (  # linked, but nobody has subscribed yet
+            routez(player_s1=None, user_s1=None),
+            [f"{peer} on {s}" for peer in ("player-s1", "user-s1") for s in (SENSOR, STATUS)],
+        ),
+        (  # another session's user, and another robot's topics
+            routez(player_s1=["robot/r2/sensor", STATUS], user_s0=[SENSOR, STATUS]),
+            ["player-s1 on robot/r1/sensor", "user-s1"],
+        ),
+        (b'{"routes": null}', ["player-s1", "user-s1"]),
+        (b"", ["player-s1", "user-s1"]),  # the monitor did not answer
     ],
 )
-def test_robot_is_linked_only_when_both_peers_of_this_session_are(
-    report: bytes, linked: bool
+def test_robot_waits_for_everyone_who_receives_its_messages(
+    report: bytes, absent: list[str]
 ) -> None:
-    assert (peers_of("robot", "s1") <= linked_peers(report)) is linked
+    assert missing("robot", "s1", "r1", report) == absent
+
+
+def test_subjects_spread_over_several_sockets_count_together() -> None:
+    routes = [
+        {"remote_name": "player-s1", "subscriptions_list": [SENSOR]},
+        {"remote_name": "player-s1"},
+        {"remote_name": "player-s1", "subscriptions_list": [STATUS]},
+    ]
+    report = json.dumps({"routes": routes}).encode()
+    assert peer_subscriptions(report) == {"player-s1": {SENSOR, STATUS}}
+
+
+# What Player makes of a reading
+
+
+@pytest.mark.parametrize(
+    "data, result",
+    [
+        (b'{"state": 25.5}', {"state": 25.5, "status": "normal"}),
+        (b'{"state": 29.9}', {"state": 29.9, "status": "normal"}),
+        (b'{"state": 30}', {"state": 30, "status": "high"}),  # the threshold itself
+        (b'{"state": "25.5"}', None),
+        (b'{"state": true}', None),
+        (b'{"state": NaN}', None),  # Python's JSON parser accepts this
+        (b"{}", None),
+        (b"[]", None),
+        (b"{", None),
+    ],
+)
+def test_player_classifies_numbers_and_skips_the_rest(
+    data: bytes, result: dict[str, object] | None
+) -> None:
+    assert process(data, threshold=30) == result
+
+
+# What Robot makes of a command
+
+
+@pytest.mark.parametrize(
+    "data, decision",
+    [
+        (b'{"command": "stop"}', Execute("stop", {"command": "stop"})),
+        (
+            b'{"command": "forward", "id": "42"}',
+            Execute("forward", {"command": "forward", "id": "42"}),
+        ),
+        (
+            b'{"command": "fly", "id": 7}',
+            Reject({"command": "fly", "id": 7, "reason": "unsupported command"}),
+        ),
+        (b"{}", Reject({"command": None, "reason": "unsupported command"})),
+        (b'"stop"', Reject({"reason": "not a JSON object"})),
+        (b"stop", Reject({"reason": "not JSON"})),
+        (b"\xff", Reject({"reason": "not JSON"})),
+    ],
+)
+def test_robot_obeys_only_commands_it_knows(
+    data: bytes, decision: Execute | Reject
+) -> None:
+    assert decide_command(data) == decision
 
 
 # What the cloud decides
@@ -194,19 +280,25 @@ def test_only_a_heartbeat_counts_as_one() -> None:
 
 
 @pytest.mark.parametrize(
-    "line, request_",
+    "line, action",
     [
-        ("list\n", encode("list")),
-        ("  connect   r1 \n", encode("connect", robot_id="r1")),
-        ("disconnect\n", encode("disconnect")),
-        ("connect\n", None),  # which robot?
-        ("connect r1 r2\n", None),
-        ("LIST\n", None),
-        ("\n", None),
+        ("list\n", Ask(encode("list"))),
+        ("  connect   r1 \n", Ask(encode("connect", robot_id="r1"))),
+        ("disconnect\n", Ask(encode("disconnect"))),
+        ("forward\n", Drive({"command": "forward"})),
+        ("stop\n", Drive({"command": "stop"})),
+        ("quit\n", Quit()),
+        ("", Quit()),  # Ctrl+D
+        ("\n", Say("")),
     ],
 )
-def test_typed_lines_become_requests(line: str, request_: str | None) -> None:
-    assert user.core.to_request(line) == request_
+def test_typed_lines_become_actions(line: str, action: Ask | Drive | Quit | Say) -> None:
+    assert parse(line) == action
+
+
+@pytest.mark.parametrize("line", ["connect\n", "connect r1 r2\n", "STOP\n", "fly\n"])
+def test_a_mistyped_line_does_nothing_but_help(line: str) -> None:
+    assert parse(line) == Say(f"Unknown command. {HELP}")
 
 
 @pytest.mark.parametrize(
@@ -220,4 +312,4 @@ def test_typed_lines_become_requests(line: str, request_: str | None) -> None:
     ],
 )
 def test_the_operator_is_told_what_happened(message: str, text: str) -> None:
-    assert text in user.core.describe(decode(message))
+    assert text in describe(decode(message))

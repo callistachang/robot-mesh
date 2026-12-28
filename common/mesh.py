@@ -8,14 +8,8 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
-from common.topology import (
-    Ports,
-    linked_peers,
-    name_for,
-    peers_of,
-    ports_for,
-    server_name,
-)
+from common.topics import missing
+from common.topology import Ports, name_for, ports_for, server_name
 
 NATS_BIN = os.getenv("NATS_BIN", "nats-server")
 HOST = "127.0.0.1"  # clients and monitoring never leave this machine
@@ -36,6 +30,10 @@ class ServerError(RuntimeError):
 def player_route() -> str:
     """The one address Robot and User are given. NATS shares the rest."""
     return f"nats://{PLAYER_HOST}:{ports_for('player', PORT_OFFSET).route}"
+
+
+def client_url(role: str) -> str:
+    return f"nats://{HOST}:{ports_for(role, PORT_OFFSET).client}"
 
 
 @asynccontextmanager
@@ -66,27 +64,26 @@ async def nats_server(
         await _stop(child)
 
 
-async def wait_for_peers(role: str, session: str) -> None:
-    """Return once this role's server is linked to both of the others."""
-    missing = peers_of(role, session)
+async def wait_for_peers(role: str, session: str, robot_id: str) -> None:
+    """Return once this role's server knows everyone who receives its messages."""
+    port = ports_for(role, PORT_OFFSET).monitor
+    absent: list[str] = []
     with suppress(TimeoutError):
         async with asyncio.timeout(LINK_TIMEOUT):
             while True:
-                port = ports_for(role, PORT_OFFSET).monitor
                 routez = await asyncio.to_thread(read_routez, port)
-                missing = peers_of(role, session) - linked_peers(routez)
-                if not missing:
+                absent = missing(role, session, robot_id, routez)
+                if not absent:
                     return
                 await asyncio.sleep(POLL_INTERVAL)
-    names = " and ".join(sorted(missing))
-    raise ServerError(f"{name_for(role, session)} has no link to {names}")
+    raise ServerError(f"{name_for(role, session)} can't see {', '.join(absent)}")
 
 
 def read_routez(port: int) -> bytes:
-    """Ask our own server for its links. b"" if it does not answer."""
+    """Ask our own server for its links and what each peer wants. b"" on failure."""
     connection = http.client.HTTPConnection(HOST, port, timeout=1)
     try:
-        connection.request("GET", "/routez")
+        connection.request("GET", "/routez?subs=1")
         return connection.getresponse().read()
     except (OSError, http.client.HTTPException):
         return b""

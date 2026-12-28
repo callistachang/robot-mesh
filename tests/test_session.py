@@ -5,9 +5,10 @@ cleanup. The `offset` fixture fails a test that leaves a NATS server behind.
 """
 
 import asyncio
+import json
 import socket
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from typing import Any
 
 import pytest
@@ -19,9 +20,11 @@ import cloud_service.main as cloud
 import robot.main as robot
 from cloud_service import session
 from common import mesh
+from common.channel import Channel
 from common.member import Member
 from common.protocol import decode, encode
 from common.topology import ports_for
+from robot.simulator import FakeJetBot
 
 
 @asynccontextmanager
@@ -31,23 +34,27 @@ async def running_cloud() -> AsyncGenerator[str]:
 
 
 @asynccontextmanager
-async def running_robot(url: str, robot_id: str = "r1") -> AsyncGenerator[None]:
-    task = asyncio.create_task(robot.run(robot_id, url))
+async def running_robot(
+    url: str, robot_id: str = "r1", jetbot: FakeJetBot | None = None
+) -> AsyncGenerator[FakeJetBot]:
+    jetbot = jetbot or FakeJetBot()
+    task = asyncio.create_task(robot.run(robot_id, url, jetbot))
     try:
         async with operator(url) as user:
             await wait_until_listed(user, robot_id)
-        yield
+        yield jetbot
     finally:
         task.cancel()
         await asyncio.wait({task})
 
 
-class Operator:
+class Operator(Member):
     """A user program without its terminal."""
 
     def __init__(self, ws: ClientConnection) -> None:
+        super().__init__("user", ws)
         self.ws = ws
-        self.member = Member("user", ws)
+        self.statuses: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.answers: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
     async def listen(self) -> None:
@@ -56,11 +63,26 @@ class Operator:
                 message = decode(await self.ws.recv())
                 match message["type"]:
                     case "start":
-                        await self.member.start(message)
+                        await self.start(message)
                     case "stop":
-                        await self.member.stop(message)
+                        await self.stop(message)
                     case _:
+                        if message["type"] == "active":
+                            self.activate()
                         self.answers.put_nowait(message)
+
+    async def receive(self, channel: Channel, topic: str, data: bytes) -> None:
+        if topic == "status":
+            self.statuses.put_nowait(json.loads(data))
+
+    async def command(self, **payload: str) -> dict[str, Any]:
+        """Send a command over the mesh and return what Robot says about it."""
+        assert self.channel is not None
+        await self.channel.publish("command", payload)
+        while True:
+            status = await asyncio.wait_for(self.statuses.get(), 5)
+            if status["event"] != "joined":
+                return status
 
     async def answer(self) -> dict[str, Any]:
         return await asyncio.wait_for(self.answers.get(), 10)
@@ -82,7 +104,7 @@ async def operator(url: str) -> AsyncGenerator[Operator]:
             yield user
         finally:
             listening.cancel()
-            await user.member.leave()
+            await user.leave()
 
 
 async def register(ws: ClientConnection, robot_id: str) -> str:
@@ -236,5 +258,68 @@ def test_a_robot_that_never_answers_cannot_hold_a_session(
                 assert "timed out waiting for" in answer["reason"]
                 assert "robot" in answer["reason"]
                 assert await user.robots() == {"r1": "available"}
+
+    asyncio.run(scenario())
+
+
+# Driving
+
+
+def test_commands_move_the_motors_and_are_confirmed(offset: int) -> None:
+    async def scenario() -> None:
+        async with running_cloud() as url, running_robot(url) as jetbot:
+            async with operator(url) as user:
+                await user.ask("connect", robot_id="r1")
+
+                done = {"source": "robot", "event": "executed", "command": "forward"}
+                assert await user.command(command="forward") == done
+                assert (jetbot.left_motor.value, jetbot.right_motor.value) == (1, 1)
+
+                status = await user.command(command="fly", id="7")
+                assert (status["event"], status["id"]) == ("rejected", "7")
+                assert jetbot.left_motor.value == 1  # still doing as last told
+
+                status = await user.command(command="stop", id="8")
+                assert (status["event"], status["id"]) == ("executed", "8")
+                assert (jetbot.left_motor.value, jetbot.right_motor.value) == (0, 0)
+
+    asyncio.run(scenario())
+
+
+class WatchfulJetBot(FakeJetBot):
+    """Notes whether a command could still arrive when it was told to stop."""
+
+    reachable_when_stopped: bool | None = None
+
+    def stop(self) -> None:
+        super().stop()
+        port = ports_for("robot", mesh.PORT_OFFSET).client
+        with socket.socket() as s:
+            self.reachable_when_stopped = s.connect_ex((mesh.HOST, port)) == 0
+
+
+@pytest.mark.parametrize("ending", ["disconnect", "user vanishes", "cloud vanishes"])
+def test_the_robot_never_drives_on_without_a_session(ending: str, offset: int) -> None:
+    jetbot = WatchfulJetBot()
+
+    async def scenario() -> None:
+        async with AsyncExitStack() as cloud_process:
+            url = await cloud_process.enter_async_context(running_cloud())
+            async with running_robot(url, jetbot=jetbot), operator(url) as user:
+                await user.ask("connect", robot_id="r1")
+                await user.command(command="forward")
+                assert jetbot.left_motor.value == 1
+
+                if ending == "disconnect":
+                    await user.ask("disconnect")
+                elif ending == "user vanishes":
+                    user.ws.transport.abort()
+                else:
+                    await cloud_process.aclose()
+                async with asyncio.timeout(5):
+                    while jetbot.left_motor.value or jetbot.right_motor.value:
+                        await asyncio.sleep(0.01)
+                # Stopping any earlier would let a late command restart the motors.
+                assert jetbot.reachable_when_stopped is False
 
     asyncio.run(scenario())

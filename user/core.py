@@ -1,22 +1,57 @@
 """What the operator typed and what the cloud said. Pure functions, no terminal."""
 
+from dataclasses import dataclass
 from typing import Any
 
 from common.protocol import encode
 
-HELP = "Commands: list, connect ROBOT_ID, disconnect, quit"
+HELP = "Commands: list, connect ROBOT_ID, forward, stop, disconnect, quit"
 
 
-def to_request(line: str) -> str | None:
-    """The message a typed line asks for, None if it isn't a command."""
+@dataclass(frozen=True)
+class Ask:
+    """Send this message to the cloud and wait for the answer."""
+
+    message: str
+
+
+@dataclass(frozen=True)
+class Drive:
+    """Publish this command to the robot over the mesh."""
+
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Say:
+    """Nothing to send, only something to show."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class Quit:
+    pass
+
+
+def parse(line: str) -> Ask | Drive | Say | Quit:
+    """Choose what a typed line asks for. No line at all means Ctrl+D."""
+    if not line:
+        return Quit()
     match line.split():
+        case ["quit"]:
+            return Quit()
         case ["list"]:
-            return encode("list")
+            return Ask(encode("list"))
         case ["connect", robot_id]:
-            return encode("connect", robot_id=robot_id)
+            return Ask(encode("connect", robot_id=robot_id))
         case ["disconnect"]:
-            return encode("disconnect")
-    return None
+            return Ask(encode("disconnect"))
+        case ["forward" | "stop" as command]:
+            return Drive({"command": command})
+        case []:
+            return Say("")
+    return Say(f"Unknown command. {HELP}")
 
 
 def describe(message: dict[str, Any]) -> str:
