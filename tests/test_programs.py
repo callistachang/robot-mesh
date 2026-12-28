@@ -157,7 +157,11 @@ def test_kill_works_on_a_program_started_in_the_background(port: int) -> None:
     for module in "cloud_service.main", "robot.main":
         program = subprocess.Popen(
             [sys.executable, "-m", module],
-            env={**os.environ, "CLOUD_PORT": str(port)},
+            env={
+                **os.environ,
+                "CLOUD_PORT": str(port),
+                "CLOUD_URL": f"ws://127.0.0.1:{port}",  # not a cloud someone is using
+            },
             stderr=subprocess.PIPE,
             text=True,
             # What a script's `&` does to the programs it starts.

@@ -1,0 +1,6 @@
+.git
+.venv
+logs
+labs
+planning
+**/__pycache__

@@ -65,6 +65,34 @@ which can split your line on screen but doesn't change what is sent.
 | Route, server to server | 16222 | 16223 | 16224 |
 | Monitor | 18222 | 18223 | 18224 |
 
+## Run with Docker
+
+This is optional, and needs no Python or `nats-server` on your machine. Start the
+cloud and a robot in one terminal.
+
+```sh
+docker compose up --build cloud robot
+```
+
+Then start the user in another, and type the same commands as before.
+
+```sh
+docker compose run --build --rm user
+```
+
+Run `docker compose down` when you're done. To run the tests or the benchmark in a
+container, use one of these.
+
+```sh
+docker compose run --build --rm user python -m pytest
+docker compose run --build --rm user python -m benchmarks.latency
+```
+
+The code is the same. Each program gets its own container and network address, so
+only `CLOUD_URL`, `PLAYER_HOST` and the addresses to listen on change. They are set in
+`compose.yaml`. No port is published to your machine. Traffic is neither encrypted nor
+password protected, so keep it on a private network.
+
 ## When something breaks
 
 Any failure ends the whole session, so a partial triangle never looks healthy. The
@@ -138,7 +166,8 @@ and 0.38 ms.
 - Commands go one at a time, after 10 that aren't counted. Each has an ID, so a late
   answer can't count for the wrong command. After 2 seconds it counts as a timeout.
 - There was no real network between the programs. Across computers, expect the
-  network's own round trip on top.
+  network's own round trip on top. In three containers on the same Mac, p50 was 0.37
+  to 0.40 ms.
 
 `BENCH_COMMANDS` and `BENCH_TIMEOUT` change the number of commands and the timeout in
 seconds. `ROBOT_ID` picks the robot.

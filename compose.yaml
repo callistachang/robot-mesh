@@ -1,0 +1,29 @@
+# The same three programs, one container each. No port is published to the host.
+# ROUTE_BIND lets the NATS servers reach each other across containers.
+name: robot-mesh
+
+services:
+  cloud:
+    build: .
+    command: python -m cloud_service.main
+    environment:
+      CLOUD_BIND: 0.0.0.0
+      PLAYER_HOST: cloud
+      ROUTE_BIND: 0.0.0.0
+
+  robot:
+    build: .
+    command: python -m robot.main
+    environment:
+      ROBOT_ID: r1
+      CLOUD_URL: ws://cloud:8000
+      ROUTE_BIND: 0.0.0.0
+
+  # Interactive, so it only starts with `docker compose run --rm user`.
+  user:
+    build: .
+    command: python -m user.main
+    environment:
+      CLOUD_URL: ws://cloud:8000
+      ROUTE_BIND: 0.0.0.0
+    profiles: [cli]
