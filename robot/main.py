@@ -3,16 +3,17 @@
 import asyncio
 import logging
 import os
+import signal
 import sys
 from contextlib import suppress
+from dataclasses import dataclass
 
-from websockets.asyncio.client import ClientConnection
+from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidURI, WebSocketException
 
 from common.channel import Channel
-from common.member import Member, connect_to_cloud
-from common.protocol import ProtocolError, decode, encode
-from common.tasks import exit_cleanly_when_told_to
+from common.member import Member
+from common.protocol import KEEPALIVE, ProtocolError, decode, encode
 from robot.core import Execute, Reject, decide
 from robot.simulator import FakeJetBot
 
@@ -29,34 +30,39 @@ class RegistrationError(RuntimeError):
     """The cloud refused to register this robot."""
 
 
+@dataclass
 class RobotMember(Member):
     """Drives the JetBot and reports its sensor during a session."""
 
-    def __init__(self, ws: ClientConnection, jetbot: FakeJetBot) -> None:
-        super().__init__("robot", ws)
-        self._jetbot = jetbot
+    jetbot: FakeJetBot
 
     async def receive(self, channel: Channel, topic: str, data: bytes) -> None:
         if topic != "command":
             return
         match decide(data):
-            case Execute(command, details):
-                if command == "forward":
-                    self._jetbot.forward()
-                else:
-                    self._jetbot.stop()
-                log.info("motors at %.1f", self._jetbot.left_motor.value)
-                await channel.announce("executed", **details)
             case Reject(details):
                 await channel.announce("rejected", **details)
+            case Execute(command, details):
+                try:
+                    if command == "forward":
+                        self.jetbot.forward()
+                    else:
+                        self.jetbot.stop()
+                except Exception as error:
+                    log.exception("%s failed, stopping the motors", command)
+                    self.jetbot.stop()
+                    await channel.announce("failed", **details, reason=str(error))
+                    return
+                log.info("motors at %.1f", self.jetbot.left_motor.value)
+                await channel.announce("executed", **details)
 
     async def work(self, channel: Channel) -> None:
         while True:
-            await channel.publish("sensor", {"state": self._jetbot.read_sensor()})
+            await channel.publish("sensor", {"state": self.jetbot.read_sensor()})
             await asyncio.sleep(SENSOR_INTERVAL)
 
     def finish(self) -> None:
-        self._jetbot.stop()  # nobody is left to stop it
+        self.jetbot.stop()  # nobody is left to stop it
         log.info("session over, motors stopped")
 
 
@@ -65,21 +71,24 @@ async def run(robot_id: str, cloud_url: str, jetbot: FakeJetBot) -> None:
     welcomed = False
     while True:
         try:
-            async with connect_to_cloud(cloud_url) as ws:
+            async with connect(
+                cloud_url,
+                ping_interval=KEEPALIVE,
+                ping_timeout=KEEPALIVE,
+                close_timeout=KEEPALIVE,
+            ) as ws:
                 await _register(ws, robot_id)
                 log.info("%s registered with %s", robot_id, cloud_url)
                 welcomed = True
                 await _serve_sessions(ws, jetbot)
-        except InvalidURI:
-            raise  # trying again won't fix a typo
-        except RegistrationError as error:
-            if not welcomed:
+        except (RegistrationError, OSError, WebSocketException, ProtocolError) as error:
+            # Trying again won't fix a typo, or an ID that was taken from the start.
+            # But after a dropped connection, the cloud may still remember the old
+            # one for a few seconds and refuse us until then.
+            taken = isinstance(error, RegistrationError) and not welcomed
+            if taken or isinstance(error, InvalidURI):
                 raise
-            # The cloud may not have noticed yet that our old connection is gone.
-            problem: Exception = error
-        except (OSError, WebSocketException, ProtocolError) as error:
-            problem = error
-        log.warning("no cloud, %s, next try in %g s", problem, RECONNECT_DELAY)
+            log.warning("no cloud, %s, next try in %g s", error, RECONNECT_DELAY)
         await asyncio.sleep(RECONNECT_DELAY)
 
 
@@ -92,7 +101,7 @@ async def _register(ws: ClientConnection, robot_id: str) -> None:
 
 async def _serve_sessions(ws: ClientConnection, jetbot: FakeJetBot) -> None:
     """Follow the cloud's instructions until the connection fails."""
-    member = RobotMember(ws, jetbot)
+    member = RobotMember("robot", ws, jetbot)
     heartbeats = asyncio.create_task(_send_heartbeats(ws))
     try:
         while True:
@@ -117,15 +126,15 @@ async def _send_heartbeats(ws: ClientConnection) -> None:
 
 
 def main() -> None:
-    exit_cleanly_when_told_to()
+    # `kill` and a closed terminal should clean up just like Ctrl+C.
+    signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
+    signal.signal(signal.SIGHUP, lambda *_: signal.raise_signal(signal.SIGINT))
     logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
     try:
         asyncio.run(run(ROBOT_ID, CLOUD_URL, FakeJetBot()))
     except KeyboardInterrupt:
         pass
-    except RegistrationError as error:
-        sys.exit(f"[robot] {error}")
-    except InvalidURI as error:
+    except (RegistrationError, InvalidURI) as error:
         sys.exit(f"[robot] {error}")
 
 

@@ -10,13 +10,13 @@ from collections.abc import Callable, Iterator
 import pytest
 
 from common import mesh
-from common.topology import PORTS, peer_subscriptions, ports_for
+from common.mesh import peer_subscriptions
 
 Launch = Callable[..., subprocess.Popen[str]]
 
 
 @pytest.fixture
-def launch(port: int, offset: int) -> Iterator[Launch]:
+def launch(port: int, nats_ports: None) -> Iterator[Launch]:
     """Start a program against this test's own cloud. Nothing outlives the test."""
     running: list[subprocess.Popen[str]] = []
 
@@ -24,7 +24,6 @@ def launch(port: int, offset: int) -> Iterator[Launch]:
         address = {
             "CLOUD_PORT": str(port),
             "CLOUD_URL": f"ws://127.0.0.1:{port}",
-            "PORT_OFFSET": str(offset),
             "NATS_LOG_DIR": str(mesh.LOG_DIR),
         }
         program = subprocess.Popen(
@@ -75,9 +74,12 @@ def type_line(program: subprocess.Popen[str], line: str) -> None:
     program.stdin.flush()
 
 
-def links(offset: int) -> dict[str, set[str]]:
+def links() -> dict[str, set[str]]:
     """Ask each server directly who it is linked to, by role."""
-    reports = {r: mesh.read_routez(ports_for(r, offset).monitor) for r in PORTS}
+    reports = {
+        role: mesh.ask_server(ports.monitor, "/routez?subs=1")
+        for role, ports in mesh.PORTS.items()
+    }
     return {
         role: {name.split("-")[0] for name in peer_subscriptions(report)}
         for role, report in reports.items()
@@ -93,7 +95,7 @@ NOTHING = {"player": set(), "robot": set(), "user": set()}
 
 
 def test_operator_drives_disconnects_and_connects_again(
-    launch: Launch, offset: int
+    launch: Launch, nats_ports: None
 ) -> None:
     cloud = launch("cloud_service.main")
     wait_for(cloud, "listening")
@@ -104,10 +106,10 @@ def test_operator_drives_disconnects_and_connects_again(
     for _ in range(2):
         type_line(user, "list")
         wait_for(user, "r1 available")
-        assert links(offset) == NOTHING  # no server runs until a robot is selected
+        assert links() == NOTHING  # no server runs until a robot is selected
         type_line(user, "connect r1")
         wait_for(user, "Connected to r1")
-        assert links(offset) == TRIANGLE
+        assert links() == TRIANGLE
 
         wait_for(user, 'robot/r1/sensor {"state": ')
         wait_for(user, 'robot/r1/processed {"state": ')
@@ -127,7 +129,7 @@ def test_operator_drives_disconnects_and_connects_again(
 @pytest.mark.parametrize("leaving", ["user.main", "robot.main", "cloud_service.main"])
 @pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
 def test_ending_a_program_during_a_session_leaves_nothing_running(
-    leaving: str, number: int, launch: Launch, offset: int
+    leaving: str, number: int, launch: Launch, nats_ports: None
 ) -> None:
     programs = {}
     for module, text in (
@@ -146,7 +148,7 @@ def test_ending_a_program_during_a_session_leaves_nothing_running(
         programs[module].send_signal(number)
     for module in order:
         output, _ = programs[module].communicate(timeout=10)
-        assert "Traceback" not in output
+        assert "Traceback" not in output and "internal error" not in output
     assert programs[leaving].returncode == 0
 
 

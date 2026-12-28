@@ -1,10 +1,11 @@
-"""One role's place in the mesh. Its own NATS server, and a client to use it."""
+"""One role's own NATS server, and a client to publish and subscribe with."""
 
 import json
 import logging
 from asyncio.subprocess import Process
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import nats
@@ -13,40 +14,28 @@ from nats.aio.client import Client
 from nats.aio.msg import Msg
 
 from common import mesh
-from common.tasks import until_first
-from common.topics import received_by, subject
 
 FAILURES = (OSError, mesh.ServerError, nats.errors.Error)
 
 
+@dataclass
 class Channel:
-    def __init__(
-        self, role: str, session: str, robot_id: str, server: Process, client: Client
-    ) -> None:
-        self.role = role
-        self.open = True  # once False, messages still in the queue are dropped
-        self._server = server
-        self._session = session
-        self._robot_id = robot_id
-        self._client = client
+    role: str
+    session: str
+    robot_id: str
+    server: Process
+    client: Client
+    open: bool = False  # messages are only acted on while this is True
 
     async def wait_for_peers(self) -> None:
-        await until_first(
-            mesh.until_exit(self._server, self.role, self._session),
-            mesh.wait_for_peers(self.role, self._session, self._robot_id),
-        )
+        await mesh.wait_for_peers(self.role, self.session, self.robot_id)
 
-    async def while_healthy(self, work: Coroutine[Any, Any, object]) -> None:
-        """Run work, but raise as soon as the triangle is no longer whole."""
-        await until_first(
-            mesh.until_exit(self._server, self.role, self._session),
-            mesh.until_unlinked(self.role, self._session, self._robot_id),
-            work,
-        )
+    async def watch(self) -> None:
+        await mesh.watch(self.server, self.role, self.session, self.robot_id)
 
     async def publish(self, topic: str, payload: dict[str, Any]) -> None:
-        data = json.dumps(payload).encode()
-        await self._client.publish(subject(self._robot_id, topic), data)
+        subject = f"robot/{self.robot_id}/{topic}"
+        await self.client.publish(subject, json.dumps(payload).encode())
 
     async def announce(self, event: str, **details: Any) -> None:
         """Tell everyone what this role just did."""
@@ -67,23 +56,23 @@ async def open_channel(
     log = logging.getLogger(role)
 
     async def on_error(error: Exception) -> None:
-        log.warning("NATS problem, %r", error)
+        log.warning("NATS client reported %r", error)
+
+    async def on_message(message: Msg) -> None:
+        log.info("%s %s", message.subject, message.data.decode(errors="replace"))
+        if channel.open:
+            topic = message.subject.split("/")[-1]
+            await receive(channel, topic, message.data)
 
     async with mesh.nats_server(role, session, seed) as server:
-        client = await nats.connect(
-            mesh.client_url(role), allow_reconnect=False, error_cb=on_error
-        )
+        url = f"nats://{mesh.HOST}:{mesh.PORTS[role].client}"
+        client = await nats.connect(url, allow_reconnect=False, error_cb=on_error)
         channel = Channel(role, session, robot_id, server, client)
-
-        async def on_message(message: Msg) -> None:
-            log.info("%s %s", message.subject, message.data.decode(errors="replace"))
-            if channel.open:
-                await receive(channel, message.subject.rsplit("/", 1)[1], message.data)
-
         try:
-            for topic in received_by(role):
-                await client.subscribe(subject(robot_id, topic), cb=on_message)
+            for topic in mesh.TOPICS[role]:
+                await client.subscribe(f"robot/{robot_id}/{topic}", cb=on_message)
             await client.flush()  # returns once our server has the subscriptions
+            channel.open = True
             yield channel
         finally:
             channel.open = False

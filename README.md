@@ -56,7 +56,6 @@ which can split your line on screen but doesn't change what is sent.
 | `THRESHOLD` | cloud | `30`, readings from here up are `high` |
 | `NATS_BIN` | all | `nats-server` |
 | `NATS_LOG_DIR` | all | `logs`, one server log per role |
-| `PORT_OFFSET` | all, same value | `0`, added to every NATS port |
 | `ROUTE_BIND` | all | `127.0.0.1`, where servers listen for each other |
 | `PLAYER_HOST` | cloud | `127.0.0.1`, where the others find Player |
 
@@ -75,8 +74,9 @@ again.
 | What happens | How it is noticed |
 | --- | --- |
 | A server won't start, or a port is taken | It never answers with its own name |
-| A server dies | Its parent process is told at once |
-| A server freezes or loses a peer | Two failed checks in a row, one second apart |
+| A server dies | Its parent process checks every second |
+| A server freezes or loses a peer | Two failed checks in a row, about 2 to 4 seconds |
+| Robot's sensor fails | Its error ends the session. A failed motor command stops the motors and is reported in `status` |
 | Robot freezes or drops off the network | No heartbeat for 6 seconds |
 | User freezes or drops off the network | Unanswered WebSocket pings |
 | The cloud goes away | The connection closes. Robot keeps trying to reconnect |
@@ -117,9 +117,9 @@ uv run pytest -v
 uv run ty check
 ```
 
-Decisions live in pure functions (`core.py`, `protocol.py`, `topology.py`, `topics.py`) and are
+Decisions live in pure functions, mostly in `core.py` and `protocol.py`, and are
 tested with plain values in `test_behavior.py`. The other tests run the real
-server and programs on free loopback ports.
+server and programs on the ports above, so close the demo before running them.
 
 After changing dependencies with `uv add`, regenerate `requirements.txt`.
 

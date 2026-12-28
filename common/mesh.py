@@ -1,21 +1,20 @@
-"""Run one nats-server child process and link it to the other two."""
+"""Run one nats-server and check that it can see the other two."""
 
 import asyncio
 import http.client
+import json
 import os
 from asyncio.subprocess import Process
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
-
-from common.topics import missing
-from common.topology import Ports, name_for, ports_for, server_name
+from typing import Any
 
 NATS_BIN = os.getenv("NATS_BIN", "nats-server")
 HOST = "127.0.0.1"  # clients and monitoring never leave this machine
 ROUTE_BIND = os.getenv("ROUTE_BIND", HOST)
 PLAYER_HOST = os.getenv("PLAYER_HOST", HOST)  # where the other two find Player
-PORT_OFFSET = int(os.getenv("PORT_OFFSET", "0"))
 LOG_DIR = Path(os.getenv("NATS_LOG_DIR", "logs"))
 STARTUP_TIMEOUT = 5.0  # seconds
 LINK_TIMEOUT = 10.0
@@ -24,21 +23,35 @@ POLL_INTERVAL = 0.05
 HEALTH_INTERVAL = 1.0
 
 
+@dataclass(frozen=True)
+class Ports:
+    client: int
+    route: int
+    monitor: int
+
+
+# The three servers may share one machine, so every port is different.
+PORTS = {
+    "player": Ports(14222, 16222, 18222),
+    "robot": Ports(14223, 16223, 18223),
+    "user": Ports(14224, 16224, 18224),
+}
+
+# What each role subscribes to. Player only watches commands, Robot executes them.
+TOPICS = {
+    "player": ["sensor", "command", "status"],
+    "robot": ["command", "status"],
+    "user": ["sensor", "processed", "status"],
+}
+
+
 class ServerError(RuntimeError):
-    """Our nats-server did not start or did not reach its peers."""
+    """Our nats-server did not start, died, or can't see the other two."""
 
 
 def player_route() -> str:
     """The one address Robot and User are given. NATS shares the rest."""
-    return f"nats://{PLAYER_HOST}:{ports_for('player', PORT_OFFSET).route}"
-
-
-def log_file_for(role: str) -> Path:
-    return LOG_DIR / f"{role}.log"
-
-
-def client_url(role: str) -> str:
-    return f"nats://{HOST}:{ports_for(role, PORT_OFFSET).client}"
+    return f"nats://{PLAYER_HOST}:{PORTS['player'].route}"
 
 
 @asynccontextmanager
@@ -46,9 +59,9 @@ async def nats_server(
     role: str, session: str, seed: str | None = None
 ) -> AsyncGenerator[Process]:
     """Run this role's nats-server for the duration of an `async with` block."""
-    name, ports = name_for(role, session), ports_for(role, PORT_OFFSET)
+    ports = PORTS[role]
     args = [
-        f"--name={name}",
+        f"--name={role}-{session}",
         f"--cluster_name={session}",
         f"--addr={HOST}",
         f"--port={ports.client}",
@@ -58,120 +71,136 @@ async def nats_server(
     ]
     if seed:
         args.append(f"--routes={seed}")
-    log_file = log_file_for(role)
+
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    with log_file.open("ab") as log:  # the child keeps its own copy of this handle
+    with open(LOG_DIR / f"{role}.log", "ab") as log:
         # In its own process group, or Ctrl+C in the terminal would hit the server
         # directly and it would vanish before we are done with it.
-        child = await asyncio.create_subprocess_exec(
+        server = await asyncio.create_subprocess_exec(
             NATS_BIN, *args, stderr=log, process_group=0
         )
     try:
-        await _wait_until_ready(child, name, ports, log_file)
-        yield child
+        await _wait_until_ready(server, role, session)
+        yield server
     finally:
-        await _stop(child)
+        await _stop(server)
+
+
+async def _wait_until_ready(server: Process, role: str, session: str) -> None:
+    """Wait until our own server says it is healthy."""
+    name = f"{role}-{session}"
+    port = PORTS[role].monitor
+    advice = f"See {LOG_DIR / role}.log, one of its ports may be in use"
+    try:
+        async with asyncio.timeout(STARTUP_TIMEOUT):
+            while server.returncode is None:
+                # Someone else's server may hold the port, so check the name first.
+                routez = await asyncio.to_thread(ask_server, port, "/routez")
+                if routez.get("server_name") == name:
+                    health = await asyncio.to_thread(ask_server, port, "/healthz")
+                    if health.get("status") == "ok":
+                        return
+                await asyncio.sleep(POLL_INTERVAL)
+    except TimeoutError:
+        raise ServerError(f"{name} took too long to start. {advice}") from None
+    raise ServerError(f"{name} quit with exit code {server.returncode}. {advice}")
+
+
+async def _stop(server: Process) -> None:
+    """Ask the server to exit, and kill it if it doesn't."""
+    if server.returncode is None:
+        with suppress(ProcessLookupError):  # it may exit just before the signal
+            server.terminate()
+    try:
+        with suppress(TimeoutError):
+            await asyncio.wait_for(server.wait(), SHUTDOWN_TIMEOUT)
+    finally:  # also when we are cancelled while waiting
+        if server.returncode is None:
+            with suppress(ProcessLookupError):
+                server.kill()
+            await server.wait()
 
 
 async def wait_for_peers(role: str, session: str, robot_id: str) -> None:
-    """Return once this role's server knows everyone who receives its messages."""
-    port = ports_for(role, PORT_OFFSET).monitor
-    absent: list[str] = []
-    with suppress(TimeoutError):
+    """Wait until our server knows what the other two subscribe to.
+
+    NATS silently drops a message that nobody is known to want, so publishing
+    any earlier could lose it.
+    """
+    port = PORTS[role].monitor
+    absent = []
+    try:
         async with asyncio.timeout(LINK_TIMEOUT):
             while True:
-                routez = await asyncio.to_thread(read_routez, port)
+                routez = await asyncio.to_thread(ask_server, port, "/routez?subs=1")
                 absent = missing(role, session, robot_id, routez)
                 if not absent:
                     return
                 await asyncio.sleep(POLL_INTERVAL)
-    raise ServerError(f"{name_for(role, session)} can't see {', '.join(absent)}")
+    except TimeoutError:
+        raise ServerError(f"{role}-{session} can't see {', '.join(absent)}") from None
 
 
-async def until_exit(child: Process, role: str, session: str) -> None:
-    """Wait for a server to die on us, which is always an error."""
-    code = await child.wait()
-    raise ServerError(
-        f"{name_for(role, session)} exited unexpectedly with code {code}. "
-        f"See {log_file_for(role)}"
-    )
+async def watch(server: Process, role: str, session: str, robot_id: str) -> None:
+    """Check our server every second, and raise once something is wrong.
 
-
-async def until_unlinked(role: str, session: str, robot_id: str) -> None:
-    """Keep checking the links, and raise after two failed checks in a row.
-
-    This also catches a frozen server, which stays alive but stops answering.
+    A frozen server stays alive but stops answering. One bad check is forgiven.
     """
-    port = ports_for(role, PORT_OFFSET).monitor
-    failed_before = False
+    name = f"{role}-{session}"
+    port = PORTS[role].monitor
+    failures = 0
     while True:
         await asyncio.sleep(HEALTH_INTERVAL)
-        routez = await asyncio.to_thread(read_routez, port)
+        if server.returncode is not None:
+            raise ServerError(
+                f"{name} exited unexpectedly with code {server.returncode}. "
+                f"See {LOG_DIR / role}.log"
+            )
+        routez = await asyncio.to_thread(ask_server, port, "/routez?subs=1")
         absent = missing(role, session, robot_id, routez)
-        if absent and failed_before:
-            name = name_for(role, session)
+        failures = failures + 1 if absent else 0
+        if failures == 2:
             if not routez:
                 raise ServerError(f"{name} stopped answering")
             raise ServerError(f"{name} lost sight of {', '.join(absent)}")
-        failed_before = bool(absent)
 
 
-def read_routez(port: int) -> bytes:
-    """Ask our own server for its links and what each peer wants. b"" on failure."""
+def ask_server(port: int, path: str) -> dict[str, Any]:
+    """Get a page from a server's monitor. {} if it doesn't answer properly."""
     connection = http.client.HTTPConnection(HOST, port, timeout=1)
     try:
-        connection.request("GET", "/routez?subs=1")
-        return connection.getresponse().read()
-    except (OSError, http.client.HTTPException):
-        return b""
+        connection.request("GET", path)
+        return json.loads(connection.getresponse().read())
+    except (OSError, http.client.HTTPException, ValueError):
+        return {}
     finally:
         connection.close()
 
 
-async def _wait_until_ready(
-    child: Process, name: str, ports: Ports, log_file: Path
-) -> None:
-    """Return once our own child answers both clients and other servers."""
-    waiting = [ports.client, ports.route]
-    with suppress(TimeoutError):
-        async with asyncio.timeout(STARTUP_TIMEOUT):
-            while child.returncode is None:
-                if server_name(await _read_greeting(waiting[0])) == name:
-                    waiting.pop(0)
-                    if not waiting:
-                        return
-                else:
-                    await asyncio.sleep(POLL_INTERVAL)
-    raise ServerError(
-        f"{name} is not ready on {HOST}:{waiting[0]} (exit code {child.returncode}). "
-        f"See {log_file}, one of its ports may be in use"
-    )
+def peer_subscriptions(routez: dict[str, Any]) -> dict[str, set[str]]:
+    """The subjects each linked server wants. NATS opens several sockets per peer."""
+    peers: dict[str, set[str]] = {}
+    for route in routez.get("routes") or []:
+        subjects = peers.setdefault(route.get("remote_name", ""), set())
+        subjects.update(route.get("subscriptions_list") or [])
+    return peers
 
 
-async def _read_greeting(port: int) -> bytes:
-    """Return the first line sent by whoever holds the port, or b"" if none."""
-    try:
-        reader, writer = await asyncio.open_connection(HOST, port)
-    except OSError:
-        return b""
-    try:
-        return await reader.readline()
-    except (OSError, ValueError):  # ValueError means the line was too long
-        return b""
-    finally:
-        writer.close()
-
-
-async def _stop(child: Process) -> None:
-    """Ask the child to exit, force it if it stalls, and collect its status."""
-    if child.returncode is None:
-        with suppress(ProcessLookupError):  # it may exit just before the signal
-            child.terminate()
-    try:
-        with suppress(TimeoutError):
-            await asyncio.wait_for(child.wait(), SHUTDOWN_TIMEOUT)
-    finally:  # also when we are cancelled while waiting, or the child would be left
-        if child.returncode is None:
-            with suppress(ProcessLookupError):
-                child.kill()
-            await child.wait()
+def missing(
+    role: str, session: str, robot_id: str, routez: dict[str, Any]
+) -> list[str]:
+    """The peers and subscriptions our server hasn't heard about yet."""
+    seen = peer_subscriptions(routez)
+    absent = []
+    for peer, topics in TOPICS.items():
+        name = f"{peer}-{session}"
+        if peer == role:
+            continue
+        if name not in seen:
+            absent.append(name)
+            continue
+        for topic in topics:
+            subject = f"robot/{robot_id}/{topic}"
+            if subject not in seen[name]:
+                absent.append(f"{name} on {subject}")
+    return absent

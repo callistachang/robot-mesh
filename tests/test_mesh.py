@@ -1,6 +1,6 @@
 """Owning and linking real nats-server processes.
 
-The `offset` fixture also fails a test that leaves any of its ports in use.
+The `nats_ports` fixture also fails a test that leaves any of its ports in use.
 """
 
 import asyncio
@@ -12,7 +12,8 @@ from asyncio.subprocess import Process
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import astuple
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import nats
 import pytest
@@ -20,11 +21,11 @@ import pytest
 import cloud_service.player
 from common import mesh
 from common.channel import Channel, open_channel
-from common.topology import ports_for
 
 
 async def assert_accepts_clients(role: str) -> None:
-    client = await nats.connect(mesh.client_url(role), allow_reconnect=False)
+    port = mesh.PORTS[role].client
+    client = await nats.connect(f"nats://{mesh.HOST}:{port}", allow_reconnect=False)
     await client.close()
 
 
@@ -61,7 +62,7 @@ def test_next_session_can_reuse_the_ports(
     ending: Callable[[Process], Awaitable[None]],
     error: type[BaseException] | None,
     exit_code: int,
-    offset: int,
+    nats_ports: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(mesh, "SHUTDOWN_TIMEOUT", 1)  # only the frozen server waits
@@ -88,7 +89,7 @@ def test_next_session_can_reuse_the_ports(
     asyncio.run(scenario())
 
 
-def test_interrupted_cleanup_still_kills_a_frozen_server(offset: int) -> None:
+def test_interrupted_cleanup_still_kills_a_frozen_server(nats_ports: None) -> None:
     async def scenario() -> None:
         frozen: asyncio.Future[Process] = asyncio.get_running_loop().create_future()
 
@@ -107,7 +108,7 @@ def test_interrupted_cleanup_still_kills_a_frozen_server(offset: int) -> None:
     asyncio.run(scenario())
 
 
-def test_never_adopts_another_nats_server(offset: int) -> None:
+def test_never_adopts_another_nats_server(nats_ports: None) -> None:
     async def scenario() -> None:
         async with mesh.nats_server("robot", "one"):
             with pytest.raises(mesh.ServerError, match="robot-two .*exit code 1"):
@@ -120,7 +121,7 @@ def test_never_adopts_another_nats_server(offset: int) -> None:
 
 @pytest.mark.parametrize("taken", [0, 1, 2], ids=["client", "route", "monitor"])
 def test_any_taken_port_is_a_startup_error(
-    taken: int, offset: int, monkeypatch: pytest.MonkeyPatch
+    taken: int, nats_ports: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(mesh, "STARTUP_TIMEOUT", 1)
 
@@ -132,7 +133,7 @@ def test_any_taken_port_is_a_startup_error(
         assert str(log_file) in str(failure.value)  # and it says where to look
         assert "address already in use" in log_file.read_text()
 
-    port = astuple(ports_for("robot", offset))[taken]
+    port = astuple(mesh.PORTS["robot"])[taken]
     with socket.create_server((mesh.HOST, port)):  # accepts, but never speaks
         asyncio.run(scenario())
 
@@ -156,7 +157,7 @@ async def eventually(condition: Callable[[], bool]) -> None:
             await asyncio.sleep(0.01)
 
 
-def test_every_subscriber_gets_every_message_from_the_very_first(offset: int) -> None:
+def test_every_subscriber_gets_every_message_from_the_very_first(nats_ports: None) -> None:
     async def scenario() -> None:
         robot, player, user = Recorder(), Recorder(), Recorder()
 
@@ -206,8 +207,22 @@ def test_every_subscriber_gets_every_message_from_the_very_first(offset: int) ->
     asyncio.run(scenario())
 
 
+def test_a_closed_channel_ignores_messages(nats_ports: None) -> None:
+    async def scenario() -> None:
+        recorder = Recorder()
+        async with open_channel("robot", "s1", "r1", recorder.receive) as channel:
+            await channel.publish("command", {"command": "stop"})
+            await eventually(lambda: len(recorder.received["command"]) == 1)
+            channel.open = False
+            await channel.publish("command", {"command": "forward"})
+            await asyncio.sleep(0.1)
+            assert recorder.received["command"] == [{"command": "stop"}]
+
+    asyncio.run(scenario())
+
+
 def test_a_server_that_nobody_listens_on_does_not_count(
-    offset: int, monkeypatch: pytest.MonkeyPatch
+    nats_ports: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(mesh, "LINK_TIMEOUT", 1)
 
@@ -230,16 +245,20 @@ def test_a_server_that_nobody_listens_on_does_not_count(
 def test_one_missed_check_is_forgiven_but_two_in_a_row_are_not(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    wanted = ["robot/r1/sensor", "robot/r1/status"]
     peers = [
-        {"remote_name": f"{peer}-s1", "subscriptions_list": wanted}
+        {
+            "remote_name": f"{peer}-s1",
+            "subscriptions_list": [f"robot/r1/{topic}" for topic in mesh.TOPICS[peer]],
+        }
         for peer in ("player", "user")
     ]
-    healthy, silent = json.dumps({"routes": peers}).encode(), b""
+    healthy: dict[str, Any] = {"routes": peers}
+    silent: dict[str, Any] = {}
     reports = [silent, healthy, silent, healthy, silent, silent]
     monkeypatch.setattr(mesh, "HEALTH_INTERVAL", 0.01)
-    monkeypatch.setattr(mesh, "read_routez", lambda port: reports.pop(0))
+    monkeypatch.setattr(mesh, "ask_server", lambda port, path: reports.pop(0))
 
+    alive = cast(Process, SimpleNamespace(returncode=None))
     with pytest.raises(mesh.ServerError, match="robot-s1 stopped answering"):
-        asyncio.run(mesh.until_unlinked("robot", "s1", "r1"))
+        asyncio.run(mesh.watch(alive, "robot", "s1", "r1"))
     assert reports == []

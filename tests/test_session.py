@@ -1,7 +1,7 @@
 """The cloud, robots and users over real connections, in one process.
 
 These cover what the pure decisions can't, which is timing, lost connections and
-cleanup. The `offset` fixture fails a test that leaves a NATS server behind.
+cleanup. The `nats_ports` fixture fails a test that leaves a NATS server behind.
 """
 
 import asyncio
@@ -11,6 +11,7 @@ import signal
 import socket
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
@@ -22,10 +23,9 @@ import cloud_service.main as cloud
 import robot.main as robot
 from cloud_service import session
 from common import mesh
-from common.channel import Channel
+from common.channel import Channel, open_channel
 from common.member import Member
 from common.protocol import decode, encode
-from common.topology import ports_for
 from robot.simulator import FakeJetBot
 
 
@@ -43,7 +43,9 @@ async def running_robot(
     task = asyncio.create_task(robot.run(robot_id, url, jetbot))
     try:
         async with operator(url) as user:
-            await wait_until_listed(user, robot_id)
+            async with asyncio.timeout(10):
+                while robot_id not in await user.robots():
+                    await asyncio.sleep(0.01)
         yield jetbot
     finally:
         task.cancel()
@@ -166,13 +168,18 @@ def test_only_heartbeats_keep_a_robot_listed(monkeypatch: pytest.MonkeyPatch) ->
 
     async def scenario() -> None:
         async with running_cloud() as url, operator(url) as user:
-            async with connect(url) as mute, running_robot(url, "healthy"):
+            async with connect(url) as mute, connect(url) as garbled:
                 await register(mute, "mute")
-                for _ in range(10):  # 1 s, more than twice the timeout
-                    with suppress(ConnectionClosed):  # the cloud hangs up partway
-                        await mute.send(encode("list"))  # valid, but no heartbeat
-                    await asyncio.sleep(0.1)
-                assert await user.robots() == {"healthy": "available"}
+                await register(garbled, "garbled")
+                async with running_robot(url, "healthy"):
+                    for _ in range(10):  # 1 s, more than twice the timeout
+                        with suppress(ConnectionClosed):  # the cloud hangs up partway
+                            await mute.send(encode("list"))  # valid, but no heartbeat
+                        await garbled.send("{")
+                        await garbled.send(encode("heartbeat"))
+                        await asyncio.sleep(0.1)
+                    robots = await user.robots()
+                    assert list(robots) == ["garbled", "healthy"]
 
     asyncio.run(scenario())
 
@@ -180,7 +187,23 @@ def test_only_heartbeats_keep_a_robot_listed(monkeypatch: pytest.MonkeyPatch) ->
 # Sessions
 
 
-def test_only_one_of_two_users_gets_the_session(offset: int) -> None:
+def test_requests_that_make_no_sense_are_explained(nats_ports: None) -> None:
+    async def scenario() -> None:
+        async with running_cloud() as url, running_robot(url):
+            async with operator(url) as user, operator(url) as other:
+                assert "not connected" in (await user.ask("disconnect"))["message"]
+                assert "unknown message" in (await user.ask("dance"))["message"]
+                await user.ws.send("{")
+                assert "not JSON" in (await user.answer())["message"]
+
+                await user.ask("connect", robot_id="r1")
+                assert "not connected" in (await other.ask("disconnect"))["message"]
+                assert await user.robots() == {"r1": "busy"}  # still in its session
+
+    asyncio.run(scenario())
+
+
+def test_only_one_of_two_users_gets_the_session(nats_ports: None) -> None:
     async def scenario() -> None:
         async with running_cloud() as url, running_robot(url):
             async with operator(url) as one, operator(url) as two:
@@ -193,7 +216,7 @@ def test_only_one_of_two_users_gets_the_session(offset: int) -> None:
 
 
 def test_a_failed_start_is_explained_and_can_be_retried(
-    offset: int, monkeypatch: pytest.MonkeyPatch
+    nats_ports: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def scenario() -> None:
         async with running_cloud() as url, running_robot(url), operator(url) as user:
@@ -204,7 +227,7 @@ def test_a_failed_start_is_explained_and_can_be_retried(
             assert "no-such-program" in answer["reason"]
 
             for role in "player", "robot":
-                port = ports_for(role, offset).monitor
+                port = mesh.PORTS[role].monitor
                 with socket.create_server((mesh.HOST, port)):
                     answer = await user.ask("connect", robot_id="r1")
                 assert answer["type"] == "disconnected"
@@ -216,7 +239,7 @@ def test_a_failed_start_is_explained_and_can_be_retried(
     asyncio.run(scenario())
 
 
-def test_losing_a_member_frees_the_others(offset: int) -> None:
+def test_losing_a_member_frees_the_others(nats_ports: None) -> None:
     async def scenario() -> None:
         async with running_cloud() as url, operator(url) as survivor:
             async with running_robot(url):
@@ -235,7 +258,7 @@ def test_losing_a_member_frees_the_others(offset: int) -> None:
     asyncio.run(scenario())
 
 
-def test_a_robot_stays_busy_until_it_confirms_its_server_is_gone(offset: int) -> None:
+def test_a_robot_stays_busy_until_it_confirms_its_server_is_gone(nats_ports: None) -> None:
     async def scenario() -> None:
         async with running_cloud() as url, operator(url) as user:
             async with connect(url) as slow:
@@ -255,7 +278,7 @@ def test_a_robot_stays_busy_until_it_confirms_its_server_is_gone(offset: int) ->
 
 
 def test_a_robot_that_never_answers_cannot_hold_a_session(
-    offset: int, monkeypatch: pytest.MonkeyPatch
+    nats_ports: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(session, "READY_TIMEOUT", 1)
     monkeypatch.setattr(session, "STOP_TIMEOUT", 0.5)
@@ -275,7 +298,7 @@ def test_a_robot_that_never_answers_cannot_hold_a_session(
 # Driving
 
 
-def test_commands_move_the_motors_and_are_confirmed(offset: int) -> None:
+def test_commands_move_the_motors_and_are_confirmed(nats_ports: None) -> None:
     async def scenario() -> None:
         async with running_cloud() as url, running_robot(url) as jetbot:
             async with operator(url) as user:
@@ -299,10 +322,9 @@ def test_commands_move_the_motors_and_are_confirmed(offset: int) -> None:
 QUEUED = 20_000
 
 
+@dataclass
 class LoggingJetBot(FakeJetBot):
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        self.calls: list[str] = []
+    calls: list[str] = field(default_factory=list)
 
     def forward(self, speed: float = 1.0) -> None:
         super().forward(speed)
@@ -320,7 +342,7 @@ async def wait_until_stopped(jetbot: FakeJetBot, seconds: float = 5) -> None:
 
 
 @pytest.mark.parametrize("ending", ["disconnect", "user vanishes", "cloud vanishes"])
-def test_the_robot_never_drives_on_without_a_session(ending: str, offset: int) -> None:
+def test_the_robot_never_drives_on_without_a_session(ending: str, nats_ports: None) -> None:
     jetbot = LoggingJetBot()
 
     async def scenario() -> None:
@@ -352,6 +374,90 @@ def test_the_robot_never_drives_on_without_a_session(ending: str, offset: int) -
     asyncio.run(scenario())
 
 
+class BrokenSensor(FakeJetBot):
+    def read_sensor(self) -> float:
+        if self.readings_taken == 2:
+            raise RuntimeError("sensor unplugged")
+        return super().read_sensor()
+
+
+class BrokenMotor(FakeJetBot):
+    def forward(self, speed: float = 1.0) -> None:
+        self.left_motor.value = speed
+        raise RuntimeError("right motor stuck")
+
+
+def test_a_failing_sensor_stops_the_robot_and_ends_the_session(
+    nats_ports: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(robot, "SENSOR_INTERVAL", 0.2)
+
+    async def scenario() -> None:
+        async with running_cloud() as url, operator(url) as user:
+            async with running_robot(url, jetbot=BrokenSensor()) as jetbot:
+                await user.ask("connect", robot_id="r1")
+                await user.command(command="forward")
+                answer = await user.answer()
+                assert answer["reason"] == "robot failed, sensor unplugged"
+                assert (jetbot.left_motor.value, jetbot.right_motor.value) == (0, 0)
+
+    asyncio.run(scenario())
+
+
+def test_a_failing_motor_stops_the_robot_and_is_reported(nats_ports: None) -> None:
+    async def scenario() -> None:
+        async with running_cloud() as url, operator(url) as user:
+            async with running_robot(url, jetbot=BrokenMotor()) as jetbot:
+                await user.ask("connect", robot_id="r1")
+                status = await user.command(command="forward", id="1")
+                assert (status["event"], status["id"]) == ("failed", "1")
+                assert status["reason"] == "right motor stuck"
+                assert (jetbot.left_motor.value, jetbot.right_motor.value) == (0, 0)
+                assert (await user.command(command="stop"))["event"] == "executed"
+
+    asyncio.run(scenario())
+
+
+def test_motors_stop_if_the_session_fails_before_it_begins(
+    nats_ports: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command can reach Robot while it still waits for User to appear."""
+    monkeypatch.setattr(mesh, "LINK_TIMEOUT", 1)
+    jetbot = LoggingJetBot()
+
+    async def scenario() -> None:
+        failed: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+        async def cloud_without_a_user(ws: ServerConnection) -> None:
+            await ws.recv()
+            await ws.send(encode("registered"))
+            seed = mesh.player_route()
+            await ws.send(encode("start", session="s1", robot_id="r1", seed=seed))
+            async for raw in ws:
+                if decode(raw)["type"] == "failed":
+                    failed.set_result(decode(raw)["reason"])
+
+        async def ignore(channel: Channel, topic: str, data: bytes) -> None:
+            pass
+
+        async with (
+            open_channel("player", "s1", "r1", ignore) as player,
+            serve(cloud_without_a_user, "127.0.0.1", 0) as server,
+        ):
+            url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            task = asyncio.create_task(robot.run("r1", url, jetbot))
+            while not failed.done():
+                await player.publish("command", {"command": "forward"})
+                await asyncio.sleep(0.05)
+            assert "can't see user-s1" in failed.result()
+            assert "forward" in jetbot.calls and jetbot.calls[-1] == "stop"
+            assert (jetbot.left_motor.value, jetbot.right_motor.value) == (0, 0)
+            task.cancel()
+            await asyncio.wait({task})
+
+    asyncio.run(scenario())
+
+
 # Breaking things in the middle of a session
 
 
@@ -371,7 +477,7 @@ def signal_server(role: str, number: int) -> None:
     ],
 )
 def test_a_broken_server_ends_the_session_and_the_next_one_works(
-    role: str, number: int, reason: str, offset: int, monkeypatch: pytest.MonkeyPatch
+    role: str, number: int, reason: str, nats_ports: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(mesh, "HEALTH_INTERVAL", 0.2)
     monkeypatch.setattr(mesh, "SHUTDOWN_TIMEOUT", 0.5)
