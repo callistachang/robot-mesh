@@ -1,16 +1,18 @@
-"""Interactive client for finding robots."""
+"""Interactive client for finding a robot and joining a session with it."""
 
 import asyncio
+import logging
 import os
 import sys
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
-from common.protocol import ProtocolError, decode, encode
+from common.member import Member
+from common.protocol import ProtocolError, decode
+from user.core import HELP, describe, to_request
 
 CLOUD_URL = os.getenv("CLOUD_URL", "ws://127.0.0.1:8000")
-HELP = "Commands: list, quit"
 
 
 def watch_stdin() -> asyncio.StreamReader:
@@ -30,36 +32,58 @@ def watch_stdin() -> asyncio.StreamReader:
     return lines
 
 
-async def list_robots(ws: ClientConnection) -> list[str]:
-    await ws.send(encode("list"))
-    reply = decode(await ws.recv())
-    if reply["type"] != "robots":
-        raise ProtocolError(reply.get("message", "unexpected reply to list"))
-    return reply["robots"]
-
-
 async def run(cloud_url: str) -> None:
     async with connect(cloud_url) as ws:
-        print(f"Connected to {cloud_url}. {HELP}")
-        lines = watch_stdin()
-        while True:
-            print("> ", end="", flush=True)
-            line = await lines.readline()
-            if not line:  # end of input, such as Ctrl+D
-                return
-            match line.decode(errors="replace").split():
-                case []:
-                    pass
-                case ["list"]:
-                    robots = await list_robots(ws)
-                    print("\n".join(robots) if robots else "No robots connected.")
-                case ["quit"]:
-                    return
-                case _:
-                    print(f"Unknown command. {HELP}")
+        print(f"Reached the cloud at {cloud_url}. {HELP}")
+        member = Member("user", ws)
+        answered = asyncio.Event()
+        # Listen while the operator types. Whichever finishes first ends the program.
+        listening = asyncio.create_task(_listen(ws, member, answered))
+        typing = asyncio.create_task(_take_commands(ws, answered))
+        try:
+            done, _ = await asyncio.wait(
+                {listening, typing}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                task.result()  # raises if the connection was lost
+        finally:
+            listening.cancel()
+            typing.cancel()
+            await member.leave()
+
+
+async def _listen(
+    ws: ClientConnection, member: Member, answered: asyncio.Event
+) -> None:
+    while True:
+        message = decode(await ws.recv())
+        match message["type"]:
+            case "start":
+                await member.start(message)
+            case "stop":
+                await member.stop(message)
+            case _:
+                print(describe(message), flush=True)
+                answered.set()
+
+
+async def _take_commands(ws: ClientConnection, answered: asyncio.Event) -> None:
+    lines = watch_stdin()
+    while True:
+        print("> ", end="", flush=True)
+        line = (await lines.readline()).decode(errors="replace")
+        if not line or line.split() == ["quit"]:  # no line at all means Ctrl+D
+            return
+        if request := to_request(line):
+            answered.clear()
+            await ws.send(request)
+            await answered.wait()
+        elif line.strip():
+            print(f"Unknown command. {HELP}")
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="[user] %(message)s")
     try:
         asyncio.run(run(CLOUD_URL))
     except KeyboardInterrupt:

@@ -1,13 +1,15 @@
-"""Register one simulated robot with the cloud and keep it alive."""
+"""Register one simulated robot with the cloud and join sessions on request."""
 
 import asyncio
 import logging
 import os
 import sys
+from contextlib import suppress
 
-from websockets.asyncio.client import connect
-from websockets.exceptions import WebSocketException
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed, WebSocketException
 
+from common.member import Member
 from common.protocol import ProtocolError, decode, encode
 
 ROBOT_ID = os.getenv("ROBOT_ID", "r1")
@@ -28,6 +30,26 @@ async def run(robot_id: str, cloud_url: str) -> None:
         if reply["type"] != "registered":
             raise RegistrationError(reply.get("message", "registration refused"))
         log.info("%s registered with %s", robot_id, cloud_url)
+
+        member = Member("robot", ws)
+        heartbeats = asyncio.create_task(_send_heartbeats(ws))
+        try:
+            while True:
+                message = decode(await ws.recv())
+                match message["type"]:
+                    case "start":
+                        await member.start(message)
+                    case "stop":
+                        await member.stop(message)
+                    case "active":
+                        log.info("session active")
+        finally:
+            heartbeats.cancel()
+            await member.leave()
+
+
+async def _send_heartbeats(ws: ClientConnection) -> None:
+    with suppress(ConnectionClosed):  # the reader sees this too and ends
         while True:
             await ws.send(encode("heartbeat"))
             await asyncio.sleep(HEARTBEAT_INTERVAL)

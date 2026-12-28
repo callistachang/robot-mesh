@@ -1,4 +1,7 @@
-"""Decisions are tested with plain values, process ownership with the real server."""
+"""Owning and linking real nats-server processes.
+
+The `offset` fixture also fails a test that leaves any of its ports in use.
+"""
 
 import asyncio
 import os
@@ -6,29 +9,17 @@ import signal
 import socket
 from asyncio.subprocess import Process
 from collections.abc import Awaitable, Callable
+from dataclasses import astuple
 
 import nats
 import pytest
 
 from common import mesh
+from common.topology import ports_for
 
 
-@pytest.mark.parametrize(
-    "greeting, name",
-    [
-        (b'INFO {"server_id":"NA","server_name":"robot-1f"} \r\n', "robot-1f"),
-        (b"", None),  # nobody listening, or closed without a word
-        (b"+OK 42\r\n", None),  # another protocol, even if the rest is valid JSON
-        (b'INFO {"server_id":"NA","server_na', None),  # died mid-line
-    ],
-)
-def test_only_a_complete_nats_greeting_identifies_a_server(
-    greeting: bytes, name: str | None
-) -> None:
-    assert mesh.server_name(greeting) == name
-
-
-async def assert_accepts_clients(port: int) -> None:
+async def assert_accepts_clients(role: str) -> None:
+    port = ports_for(role, mesh.PORT_OFFSET).client
     client = await nats.connect(f"nats://{mesh.HOST}:{port}", allow_reconnect=False)
     await client.close()
 
@@ -62,20 +53,20 @@ async def freeze_server(child: Process) -> None:
         (freeze_server, None, -signal.SIGKILL),
     ],
 )
-def test_next_session_can_reuse_the_port(
+def test_next_session_can_reuse_the_ports(
     ending: Callable[[Process], Awaitable[None]],
     error: type[BaseException] | None,
     exit_code: int,
-    port: int,
+    offset: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(mesh, "SHUTDOWN_TIMEOUT", 1)  # only the frozen server waits
     children: list[Process] = []
 
     async def session() -> None:
-        async with mesh.nats_server("test", port) as child:
+        async with mesh.nats_server("robot", "one") as child:
             children.append(child)
-            await assert_accepts_clients(port)
+            await assert_accepts_clients("robot")
             await ending(child)
 
     async def scenario() -> None:
@@ -87,32 +78,67 @@ def test_next_session_can_reuse_the_port(
         with pytest.raises(ProcessLookupError):
             os.kill(child.pid, 0)  # signal 0 asks the OS whether the PID exists
 
-        async with mesh.nats_server("test", port):
-            await assert_accepts_clients(port)
+        async with mesh.nats_server("robot", "two"):
+            await assert_accepts_clients("robot")
 
     asyncio.run(scenario())
 
 
-def test_never_adopts_another_nats_server(port: int) -> None:
+def test_never_adopts_another_nats_server(offset: int) -> None:
     async def scenario() -> None:
-        async with mesh.nats_server("test", port):
-            with pytest.raises(mesh.ServerError, match=f"{port} .exit code 1"):
-                async with mesh.nats_server("test", port):
+        async with mesh.nats_server("robot", "one"):
+            with pytest.raises(mesh.ServerError, match="robot-two .*exit code 1"):
+                async with mesh.nats_server("robot", "two"):
                     pytest.fail("adopted a server it did not launch")
-            await assert_accepts_clients(port)  # and the owner is unharmed
+            await assert_accepts_clients("robot")  # and the owner is unharmed
 
     asyncio.run(scenario())
 
 
-def test_gives_up_on_a_port_owner_that_never_speaks(
-    port: int, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("taken", [0, 1, 2], ids=["client", "route", "monitor"])
+def test_any_taken_port_is_a_startup_error(
+    taken: int, offset: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(mesh, "STARTUP_TIMEOUT", 1)
 
     async def scenario() -> None:
-        with pytest.raises(mesh.ServerError, match=str(port)):
-            async with mesh.nats_server("test", port):
-                pytest.fail("mistook a silent listener for NATS")
+        with pytest.raises(mesh.ServerError) as failure:
+            async with mesh.nats_server("robot", "one"):
+                pytest.fail("started without all of its ports")
+        log_file = mesh.LOG_DIR / "robot.log"
+        assert str(log_file) in str(failure.value)  # and it says where to look
+        assert "address already in use" in log_file.read_text()
 
-    with socket.create_server((mesh.HOST, port)):
+    port = astuple(ports_for("robot", offset))[taken]
+    with socket.create_server((mesh.HOST, port)):  # accepts, but never speaks
         asyncio.run(scenario())
+
+
+def test_robot_and_user_find_each_other_through_player(offset: int) -> None:
+    async def scenario() -> None:
+        seed = mesh.player_route()
+        async with (
+            mesh.nats_server("player", "s1"),
+            mesh.nats_server("robot", "s1", seed),
+            mesh.nats_server("user", "s1", seed),
+        ):
+            for role in "player", "robot", "user":
+                await mesh.wait_for_peers(role, "s1")
+
+    asyncio.run(scenario())
+
+
+def test_an_incomplete_triangle_names_who_is_missing(
+    offset: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mesh, "LINK_TIMEOUT", 1)
+
+    async def scenario() -> None:
+        async with (
+            mesh.nats_server("player", "s1"),
+            mesh.nats_server("robot", "s1", mesh.player_route()),
+        ):
+            with pytest.raises(mesh.ServerError, match="no link to user-s1$"):
+                await mesh.wait_for_peers("robot", "s1")
+
+    asyncio.run(scenario())

@@ -1,8 +1,8 @@
 # Robot, Cloud and User mesh
 
-Work in progress. So far robots register with the cloud and users can list them.
-The project can also start, check and stop one local `nats-server` from Python
-(`common/mesh.py`). Nothing uses that yet, so no NATS server runs.
+Work in progress. So far a user can list robots, select one and disconnect again.
+Selecting a robot starts three `nats-server` processes, one each for Player, Robot
+and User, and links them in a triangle. No messages travel over it yet.
 
 ## Setup
 
@@ -29,11 +29,16 @@ Use one terminal for each program and start the cloud first.
 uv run python -m cloud_service.main
 uv run python -m robot.main              # registers as r1
 ROBOT_ID=r2 uv run python -m robot.main  # optional second robot
-uv run python -m user.main               # then type list or quit
+uv run python -m user.main               # then type connect r1
 ```
 
-Stop any of them with Ctrl+C. A second robot with the same ID is refused, and a
-robot that stops sending heartbeats is removed.
+The user program takes `list`, `connect ROBOT_ID`, `disconnect` and `quit`. Stop
+any program with Ctrl+C.
+
+- One session runs at a time. A second user is told the cloud is busy.
+- No NATS server runs until a robot is selected, and all three stop afterwards.
+- A second robot with the same ID is refused, and a robot that stops sending
+  heartbeats is removed.
 
 | Variable | Used by | Default |
 | --- | --- | --- |
@@ -42,6 +47,17 @@ robot that stops sending heartbeats is removed.
 | `CLOUD_URL` | robot, user | `ws://127.0.0.1:8000` |
 | `ROBOT_ID` | robot | `r1` |
 | `HEARTBEAT_INTERVAL` | robot | `2` seconds |
+| `NATS_BIN` | all | `nats-server` |
+| `NATS_LOG_DIR` | all | `logs`, one server log per role |
+| `PORT_OFFSET` | all, same value | `0`, added to every NATS port |
+| `ROUTE_BIND` | all | `127.0.0.1`, where servers listen for each other |
+| `PLAYER_HOST` | cloud | `127.0.0.1`, where the others find Player |
+
+| NATS port | Player | Robot | User |
+| --- | --- | --- | --- |
+| Client | 14222 | 14223 | 14224 |
+| Route, server to server | 16222 | 16223 | 16224 |
+| Monitor | 18222 | 18223 | 18224 |
 
 ## Check
 
@@ -50,7 +66,9 @@ uv run pytest -v
 uv run ty check
 ```
 
-The tests launch the real server on free loopback ports. Add `-s` to see its log.
+Decisions live in pure functions (`core.py`, `protocol.py`, `topology.py`) and are
+tested with plain values in `test_behavior.py`. The other tests run the real
+server and programs on free loopback ports.
 
 After changing dependencies with `uv add`, regenerate `requirements.txt`.
 
