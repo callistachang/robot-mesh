@@ -1,8 +1,7 @@
 """JSON messages exchanged with the cloud over WebSocket.
 
-Assumption: the brief doesn't say how the cloud talks to Robot and User. We use
-WebSocket, because it works before any NATS server is running and shows when somebody
-has left.
+Assumption: the cloud talks to Robot and User over WebSocket, because it works before
+any NATS server is running and shows when somebody has left.
 """
 
 import json

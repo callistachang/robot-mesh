@@ -39,9 +39,8 @@ PORTS = {
     "user": Ports(14224, 16224, 18224),
 }
 
-# Assumption: Player also receives commands. Section 6.3 asks for this, but the topic
-# table lists only Robot. User could have repeated them on `status`, but this way Player
-# sees exactly what Robot sees. Only Robot acts on them.
+# Assumption: Player also receives commands, so it sees exactly what Robot sees. Only
+# Robot acts on them.
 TOPICS = {
     "player": ["sensor", "command", "status"],
     "robot": ["command", "status"],
@@ -56,9 +55,7 @@ class ServerError(RuntimeError):
 def player_address() -> str:
     """The one address Robot and User are given.
 
-    Assumption: "all three servers connect" means a direct link between each pair. The
-    brief doesn't say how Robot and User find each other. Here both connect to Player,
-    and NATS then tells them each other's address.
+    Both connect to Player, and NATS then tells them each other's address.
     """
     return f"nats://{PLAYER_HOST}:{PORTS['player'].route}"
 

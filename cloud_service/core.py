@@ -10,7 +10,7 @@ def find_registration_problem(robot_id: object, robots: Collection[str]) -> str 
     if not is_robot_id(robot_id):
         return "robot_id must be 1 to 64 letters, digits, '_' or '-'"
     if robot_id in robots:
-        # Assumption: the first robot keeps the ID. A duplicate can't take it over.
+        # The first robot keeps the ID. A duplicate can't take it over.
         return f"robot {robot_id} is already registered"
     return None
 

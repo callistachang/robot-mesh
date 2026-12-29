@@ -36,7 +36,7 @@ class RegistrationError(RuntimeError):
 class RobotMember(Member):
     """Drives the JetBot and reports its sensor during a session.
 
-    Assumption: `forward` means "drive until told to stop", because the brief gives no
+    Assumption: `forward` means "drive until told to stop", because the command has no
     distance or duration. So the robot also stops itself whenever a session ends.
     """
 

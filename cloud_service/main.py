@@ -1,8 +1,7 @@
 """Connect robots and users, and run at most one session between them.
 
-Assumption: Player starts when a user connects. Section 1 says it starts with the
-robot, but section 4.3 says it starts with the user. We follow 4.3, because until a user
-connects there is nobody to send the results to.
+Assumption: Player starts when a user connects, not when the robot does. Until then
+there is nobody to send the results to.
 """
 
 import asyncio
@@ -27,8 +26,8 @@ from common.runtime import KEEPALIVE, install_signal_handlers
 
 HOST = os.getenv("CLOUD_BIND", "127.0.0.1")
 PORT = int(os.getenv("CLOUD_PORT", "8000"))
-# Assumption: the brief gives no timing. Robots send a heartbeat every 2 seconds and are
-# removed after 6 seconds of silence, so a late one does no harm.
+# Assumption: robots send a heartbeat every 2 seconds and are removed after 6 seconds of
+# silence, so a late one does no harm.
 HEARTBEAT_TIMEOUT = float(os.getenv("HEARTBEAT_TIMEOUT", "6"))  # seconds
 
 log = logging.getLogger("cloud")
@@ -37,10 +36,9 @@ log = logging.getLogger("cloud")
 class Cloud:
     def __init__(self) -> None:
         self.robots: dict[str, ServerConnection] = {}
-        # Assumption: one session at a time, across all robots. The brief wants a Player
-        # for each robot, but doesn't say what a second user gets. One session shows the
-        # whole flow, and a second user is told to try later. To support more, give each
-        # robot its own Session and its own set of ports.
+        # Assumption: one session at a time, across all robots. A second user is told to
+        # try later. To support more, give each robot its own Session and its own set
+        # of ports.
         self.session: Session | None = None
         self.session_task: asyncio.Task[None] | None = None
 

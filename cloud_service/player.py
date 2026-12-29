@@ -1,7 +1,7 @@
 """Player, the cloud's own side of the triangle. Classifies sensor readings.
 
-Assumption: Player runs inside the cloud program. The brief allows "a component or
-process", and labelling a number doesn't need its own process. Its NATS server has one.
+Player runs inside the cloud program, because labelling a number doesn't need its own
+process. Its NATS server has one.
 """
 
 import json
@@ -12,8 +12,7 @@ from typing import Any
 
 from common.channel import Channel
 
-# Assumption: the brief doesn't say what `state` measures or what counts as normal. We
-# treat it as degrees Celsius, and 30 or more is "high".
+# Assumption: a `state` below 30 is "normal", and anything else is "high".
 THRESHOLD = float(os.getenv("THRESHOLD", "30"))
 
 log = logging.getLogger("player")

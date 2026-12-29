@@ -44,15 +44,14 @@ class Channel:
             raise self.error
 
     async def publish(self, topic: str, payload: dict[str, Any]) -> None:
-        # Assumption: "every message" means every message sent while you are connected.
+        # Assumption: a message only reaches whoever is connected when it is sent.
         # Nothing is stored or sent again, because an old `forward` could be dangerous.
         subject = f"robot/{self.robot_id}/{topic}"
         await self.client.publish(subject, json.dumps(payload).encode())
 
     async def publish_status(self, event: str, **details: Any) -> None:
-        # Assumption: the brief gives no example of a status message. Ours says who sent
-        # it and what happened: joined, executed, rejected or failed. This tells the
-        # user what became of each command.
+        # A status says who sent it and what happened: joined, executed, rejected or
+        # failed. This tells the user what became of each command.
         await self.publish("status", {"source": self.role, "event": event, **details})
 
 
