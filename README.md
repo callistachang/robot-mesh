@@ -82,7 +82,7 @@ most readings are omitted.
 tidied here. In the real CLI, replies and readings also print after the `>`
 prompt, even while you type.
 
-```text
+```ini
 > list
 r1 available
 > connect r1
@@ -103,7 +103,7 @@ Session over, user disconnected.
 
 **Terminal 2: Robot.** It receives each command, sets its motors and reports back.
 
-```text
+```ini
 [robot] r1 registered with ws://127.0.0.1:8000
 [robot] linked to both peers
 [robot] robot/r1/command {"command": "forward"}
@@ -118,7 +118,7 @@ Session over, user disconnected.
 **Terminal 1: Cloud Service.** `[cloud]` lines manage the session, and `[player]`
 lines are the messages the Player receives.
 
-```text
+```ini
 [cloud] listening on ws://127.0.0.1:8000
 [cloud] r1 registered
 [cloud] session 09d5caf8 starting with r1
