@@ -141,24 +141,22 @@ directly to each other, so the mesh needs no message-forwarding code. Each
 session has its own Player, which runs inside the Cloud Service process.
 
 ```mermaid
-flowchart LR
+flowchart TB
+    subgraph Cloud["Cloud Service"]
+        C[Session management] --- P[Player]
+        P --- NP[NATS server]
+    end
     subgraph Robot["Robot"]
-        direction TB
         R[Robot simulator] --- NR[NATS server]
     end
-    subgraph Cloud["Cloud Service"]
-        direction TB
-        C[Session management] --- P[Player] --- NP[NATS server]
-    end
     subgraph User["User PC"]
-        direction TB
         U[CLI] --- NU[NATS server]
     end
-    Robot -. WebSocket .-> Cloud
-    Robot <== NATS ==> Cloud
-    User -. WebSocket .-> Cloud
-    Cloud <== NATS ==> User
-    Robot <== NATS ==> User
+    R -. WebSocket .-> C
+    U -. WebSocket .-> C
+    NP <==> NR
+    NP <==> NU
+    NR <==> NU
 ```
 
 A session goes through these steps:
