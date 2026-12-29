@@ -44,8 +44,18 @@ uv run python -m robot.main
 uv run python -m user.main
 ```
 
-Press Ctrl+C to stop a program. To add a second Robot, which another User can
-drive at the same time, run `ROBOT_ID=r2 uv run python -m robot.main`.
+The CLI's commands are `list`, `connect ROBOT_ID`, `forward`, `stop`,
+`disconnect` and `quit`. Press Ctrl+C to stop a program.
+
+To add a second Robot, which another User can drive at the same time:
+
+```sh
+# Terminal 4: second Robot
+ROBOT_ID=r2 uv run python -m robot.main
+
+# Terminal 5: second User, then type `connect r2`
+uv run python -m user.main
+```
 
 ### Docker
 
@@ -65,9 +75,12 @@ docker compose down
 ## Example session
 
 One session, seen from all three terminals. The User connects to `r1`, drives it,
-stops it and disconnects. `joined` status messages and most readings are omitted.
+stops it and disconnects. The CLI's startup message, `joined` status messages and
+most readings are omitted.
 
-**Terminal 3: User.** Lines starting with `>` are typed commands.
+**Terminal 3: User.** Lines starting with `>` are typed commands. The output is
+tidied here. In the real CLI, replies and readings also print after the `>`
+prompt, even while you type.
 
 ```text
 > list
@@ -128,22 +141,24 @@ directly to each other, so the mesh needs no message-forwarding code. Each
 session has its own Player, which runs inside the Cloud Service process.
 
 ```mermaid
-flowchart TB
-    subgraph Cloud["Cloud Service"]
-        C[Session management] --- P[Player]
-        P --- NP[NATS server]
-    end
+flowchart LR
     subgraph Robot["Robot"]
+        direction TB
         R[Robot simulator] --- NR[NATS server]
     end
+    subgraph Cloud["Cloud Service"]
+        direction TB
+        C[Session management] --- P[Player] --- NP[NATS server]
+    end
     subgraph User["User PC"]
+        direction TB
         U[CLI] --- NU[NATS server]
     end
-    R -. WebSocket .-> C
-    U -. WebSocket .-> C
-    NP <==> NR
-    NP <==> NU
-    NR <==> NU
+    Robot -. WebSocket .-> Cloud
+    Robot <== NATS ==> Cloud
+    User -. WebSocket .-> Cloud
+    Cloud <== NATS ==> User
+    Robot <== NATS ==> User
 ```
 
 A session goes through these steps:
@@ -200,6 +215,9 @@ JetBot-style Python API, while the Player only logs them.
   by default, and other bind addresses are only safe on a trusted network.
 
 ## Tests
+
+Stop any Cloud Service, Robot and User running locally first, because the tests
+use the same ports.
 
 ```sh
 uv run pytest

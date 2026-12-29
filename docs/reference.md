@@ -35,19 +35,25 @@ sequenceDiagram
 
 ## Settings
 
-| Environment variable                      | Default                     |
-| ----------------------------------------- | --------------------------- |
-| `CLOUD_BIND`, `CLOUD_PORT`                | `127.0.0.1`, `8000`         |
-| `CLOUD_URL`, `ROBOT_ID`                   | `ws://127.0.0.1:8000`, `r1` |
-| `THRESHOLD`, `SENSOR_INTERVAL`            | `30`, `1` second            |
-| `HEARTBEAT_INTERVAL`, `HEARTBEAT_TIMEOUT` | `2`, `6` seconds            |
-| `KEEPALIVE`, `RECONNECT_DELAY`            | `2` seconds                 |
-| `NATS_LOG_DIR`                            | `logs`                      |
-| `ROUTE_BIND`, `PLAYER_HOST`               | `127.0.0.1`                 |
-| `BENCH_COMMANDS`                          | `100`                       |
+| Environment variable | Default               | Read by                | Purpose                                                   |
+| -------------------- | --------------------- | ---------------------- | --------------------------------------------------------- |
+| `CLOUD_BIND`         | `127.0.0.1`           | Cloud Service          | Address it listens on                                     |
+| `CLOUD_PORT`         | `8000`                | Cloud Service          | Port it listens on                                        |
+| `CLOUD_URL`          | `ws://127.0.0.1:8000` | Robot, User, benchmark | Where to reach the Cloud Service                          |
+| `ROBOT_ID`           | `r1`                  | Robot, benchmark       | The Robot's name, or the Robot to benchmark               |
+| `THRESHOLD`          | `30`                  | Cloud Service          | Reading at which the Player's label becomes `high`        |
+| `SENSOR_INTERVAL`    | `1` second            | Robot                  | Time between readings                                     |
+| `HEARTBEAT_INTERVAL` | `2` seconds           | Robot                  | Time between heartbeats                                   |
+| `HEARTBEAT_TIMEOUT`  | `6` seconds           | Cloud Service          | Time without a heartbeat before a Robot is removed        |
+| `KEEPALIVE`          | `2` seconds           | All programs           | Time between WebSocket pings, and the wait for each reply |
+| `RECONNECT_DELAY`    | `2` seconds           | Robot                  | Wait before trying the Cloud Service again                |
+| `NATS_LOG_DIR`       | `logs`                | All programs           | Folder for the NATS server logs                           |
+| `ROUTE_BIND`         | `127.0.0.1`           | All programs           | Address each NATS server accepts other servers on         |
+| `PLAYER_HOST`        | `127.0.0.1`           | Cloud Service          | Address the Robot and User use to reach the Player        |
+| `BENCH_COMMANDS`     | `100`                 | Benchmark              | Number of commands to time                                |
 
-`THRESHOLD` is the reading at which the Player's label changes from `normal` to
-`high`.
+Docker containers don't see variables set in your shell. Set them under
+`environment` in `compose.yaml` instead.
 
 ## Ports
 
