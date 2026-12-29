@@ -220,8 +220,6 @@ It measures the time from publishing a `stop` command to receiving the Robot's
 
 ## Design decisions and assumptions
 
-Each one is marked with `Assumption:` in the code it affects.
-
 - The Player starts when a user connects. Until then, nobody needs its output.
 - The Player receives every command the Robot does, so its log is complete.
 - WebSockets handle setup, because they work before any NATS server is running.
