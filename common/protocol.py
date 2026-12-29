@@ -1,18 +1,17 @@
-"""JSON messages exchanged with the cloud over WebSocket."""
+"""JSON messages exchanged with the cloud over WebSocket.
+
+Assumption: the brief doesn't say how the cloud talks to Robot and User. We use
+WebSocket, because it works before any NATS server is running and shows when somebody
+has left.
+"""
 
 import json
-import os
 import re
-from typing import Any, TypeGuard
+from typing import Any
 
 # IDs become part of NATS subjects, where dots, spaces, `*` and `>` are special
 # and our own topics use `/` as the separator.
 ROBOT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
-
-# WebSocket pings are answered by the library, so an unanswered one means the other
-# program is frozen or unreachable. Used as the interval between pings, the time to
-# wait for an answer, and the time to wait for a goodbye before hanging up.
-KEEPALIVE = float(os.getenv("KEEPALIVE", "2"))  # seconds
 
 
 class ProtocolError(ValueError):
@@ -34,5 +33,5 @@ def decode(raw: str | bytes) -> dict[str, Any]:
     return message
 
 
-def is_robot_id(value: object) -> TypeGuard[str]:
+def is_robot_id(value: object) -> bool:
     return isinstance(value, str) and ROBOT_ID.fullmatch(value) is not None

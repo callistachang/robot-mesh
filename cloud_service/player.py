@@ -1,4 +1,8 @@
-"""Player, the cloud's own side of the triangle. Classifies sensor readings."""
+"""Player, the cloud's own side of the triangle. Classifies sensor readings.
+
+Assumption: Player runs inside the cloud program. The brief allows "a component or
+process", and labelling a number doesn't need its own process. Its NATS server has one.
+"""
 
 import json
 import logging
@@ -8,7 +12,8 @@ from typing import Any
 
 from common.channel import Channel
 
-# The brief doesn't say what `state` measures. We assume a temperature in Celsius.
+# Assumption: the brief doesn't say what `state` measures or what counts as normal. We
+# treat it as degrees Celsius, and 30 or more is "high".
 THRESHOLD = float(os.getenv("THRESHOLD", "30"))
 
 log = logging.getLogger("player")
@@ -30,7 +35,8 @@ def process(data: bytes, threshold: float) -> dict[str, Any] | None:
 async def receive(channel: Channel, topic: str, data: bytes) -> None:
     if topic != "sensor":
         return  # commands and status are only observed, and already logged
-    if result := process(data, THRESHOLD):
+    result = process(data, THRESHOLD)
+    if result:
         await channel.publish("processed", result)
     else:
         log.warning("ignored an unusable reading")

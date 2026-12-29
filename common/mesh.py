@@ -4,6 +4,7 @@ import asyncio
 import http.client
 import json
 import os
+import time
 from asyncio.subprocess import Process
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
@@ -11,8 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-NATS_BIN = os.getenv("NATS_BIN", "nats-server")
+NATS_BIN = "nats-server"
 HOST = "127.0.0.1"  # clients and monitoring never leave this machine
+# There is no password or encryption, so by default only this machine can connect.
 ROUTE_BIND = os.getenv("ROUTE_BIND", HOST)
 PLAYER_HOST = os.getenv("PLAYER_HOST", HOST)  # where the other two find Player
 LOG_DIR = Path(os.getenv("NATS_LOG_DIR", "logs"))
@@ -37,8 +39,9 @@ PORTS = {
     "user": Ports(14224, 16224, 18224),
 }
 
-# What each role subscribes to. Assumption: section 6.3 of the brief wants Player to
-# receive commands too, so it does, but only Robot executes them.
+# Assumption: Player also receives commands. Section 6.3 asks for this, but the topic
+# table lists only Robot. User could have repeated them on `status`, but this way Player
+# sees exactly what Robot sees. Only Robot acts on them.
 TOPICS = {
     "player": ["sensor", "command", "status"],
     "robot": ["command", "status"],
@@ -50,14 +53,19 @@ class ServerError(RuntimeError):
     """Our nats-server did not start, died, or can't see the other two."""
 
 
-def player_route() -> str:
-    """The one address Robot and User are given. NATS shares the rest."""
+def player_address() -> str:
+    """The one address Robot and User are given.
+
+    Assumption: "all three servers connect" means a direct link between each pair. The
+    brief doesn't say how Robot and User find each other. Here both connect to Player,
+    and NATS then tells them each other's address.
+    """
     return f"nats://{PLAYER_HOST}:{PORTS['player'].route}"
 
 
 @asynccontextmanager
 async def nats_server(
-    role: str, session: str, seed: str | None = None
+    role: str, session: str, player_address: str | None = None
 ) -> AsyncGenerator[Process]:
     """Run this role's nats-server for the duration of an `async with` block."""
     ports = PORTS[role]
@@ -70,16 +78,10 @@ async def nats_server(
         f"--cluster=nats://{ROUTE_BIND}:{ports.route}",
         "--no_advertise",
     ]
-    if seed:
-        args.append(f"--routes={seed}")
+    if player_address:
+        args.append(f"--routes={player_address}")
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    # Have the servers ping each other every second. By default it takes NATS more than
-    # a minute to notice that a link went silent, and the robot would drive on.
-    config = LOG_DIR / f"{role}.conf"
-    config.write_text('ping_interval: "1s"\nping_max: 2\n')
-    args.append(f"--config={config}")
-
     with open(LOG_DIR / f"{role}.log", "ab") as log:
         # In its own process group, or Ctrl+C in the terminal would hit the server
         # directly and it would vanish before we are done with it.
@@ -98,19 +100,19 @@ async def _wait_until_ready(server: Process, role: str, session: str) -> None:
     name = f"{role}-{session}"
     port = PORTS[role].monitor
     advice = f"See {LOG_DIR / role}.log, one of its ports may be in use"
-    try:
-        async with asyncio.timeout(STARTUP_TIMEOUT):
-            while server.returncode is None:
-                # Someone else's server may hold the port, so check the name first.
-                routez = await asyncio.to_thread(ask_server, port, "/routez")
-                if routez.get("server_name") == name:
-                    health = await asyncio.to_thread(ask_server, port, "/healthz")
-                    if health.get("status") == "ok":
-                        return
-                await asyncio.sleep(POLL_INTERVAL)
-    except TimeoutError:
-        raise ServerError(f"{name} took too long to start. {advice}") from None
-    raise ServerError(f"{name} quit with exit code {server.returncode}. {advice}")
+    deadline = time.monotonic() + STARTUP_TIMEOUT
+    while time.monotonic() < deadline:
+        if server.returncode is not None:
+            code = server.returncode
+            raise ServerError(f"{name} quit with exit code {code}. {advice}")
+        # Someone else's server may hold the port, so check the name first.
+        routez = await asyncio.to_thread(read_monitor, port, "/routez")
+        if routez.get("server_name") == name:
+            health = await asyncio.to_thread(read_monitor, port, "/healthz")
+            if health.get("status") == "ok":
+                return
+        await asyncio.sleep(POLL_INTERVAL)
+    raise ServerError(f"{name} took too long to start. {advice}")
 
 
 async def _stop(server: Process) -> None:
@@ -136,19 +138,17 @@ async def wait_for_peers(role: str, session: str, robot_id: str) -> None:
     """
     port = PORTS[role].monitor
     absent = []
-    try:
-        async with asyncio.timeout(LINK_TIMEOUT):
-            while True:
-                routez = await asyncio.to_thread(ask_server, port, "/routez?subs=1")
-                absent = missing(role, session, robot_id, routez)
-                if not absent:
-                    return
-                await asyncio.sleep(POLL_INTERVAL)
-    except TimeoutError:
-        raise ServerError(f"{role}-{session} can't see {', '.join(absent)}") from None
+    deadline = time.monotonic() + LINK_TIMEOUT
+    while time.monotonic() < deadline:
+        routez = await asyncio.to_thread(read_monitor, port, "/routez?subs=1")
+        absent = find_missing_peers(role, session, robot_id, routez)
+        if not absent:
+            return
+        await asyncio.sleep(POLL_INTERVAL)
+    raise ServerError(f"{role}-{session} can't see {', '.join(absent)}")
 
 
-async def watch(server: Process, role: str, session: str, robot_id: str) -> None:
+async def watch_links(server: Process, role: str, session: str, robot_id: str) -> None:
     """Check our server every second, and raise once something is wrong.
 
     A frozen server stays alive but stops answering. One bad check is forgiven.
@@ -163,8 +163,8 @@ async def watch(server: Process, role: str, session: str, robot_id: str) -> None
                 f"{name} exited unexpectedly with code {server.returncode}. "
                 f"See {LOG_DIR / role}.log"
             )
-        routez = await asyncio.to_thread(ask_server, port, "/routez?subs=1")
-        absent = missing(role, session, robot_id, routez)
+        routez = await asyncio.to_thread(read_monitor, port, "/routez?subs=1")
+        absent = find_missing_peers(role, session, robot_id, routez)
         failures = failures + 1 if absent else 0
         if failures == 2:
             if not routez:
@@ -172,7 +172,7 @@ async def watch(server: Process, role: str, session: str, robot_id: str) -> None
             raise ServerError(f"{name} lost sight of {', '.join(absent)}")
 
 
-def ask_server(port: int, path: str) -> dict[str, Any]:
+def read_monitor(port: int, path: str) -> dict[str, Any]:
     """Get a page from a server's monitor. {} if it doesn't answer properly."""
     connection = http.client.HTTPConnection(HOST, port, timeout=1)
     try:
@@ -193,7 +193,7 @@ def peer_subscriptions(routez: dict[str, Any]) -> dict[str, set[str]]:
     return peers
 
 
-def missing(
+def find_missing_peers(
     role: str, session: str, robot_id: str, routez: dict[str, Any]
 ) -> list[str]:
     """The peers and subscriptions our server hasn't heard about yet."""

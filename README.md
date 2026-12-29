@@ -1,52 +1,54 @@
 # Robot, Cloud and User mesh
 
-An operator picks a robot, watches its sensor and drives it. Picking a robot starts
-three NATS servers, one each for the robot, the user and a cloud-side Player. They link
-up in a triangle, and readings and commands travel directly between them.
+Pick a simulated robot from the CLI, watch its sensor and drive it. The cloud
+starts a Player when you connect. Robot, User and Player each run a NATS server.
+The three servers link directly, so commands and readings travel between peers.
 
-1. [Setup](#1-setup)
-2. [Demo](#2-demo)
-3. [Architecture](#3-architecture)
-4. [Verification](#4-verification)
-5. [Assumptions and limitations](#5-assumptions-and-limitations)
+## 1. Run locally
 
-## 1. Setup
-
-You need [uv](https://docs.astral.sh/uv/) and `nats-server`, tested with v2.15.4.
-Install the server with `brew install nats-server` or from the
-[NATS releases](https://github.com/nats-io/nats-server/releases). The `nats` CLI is a
-different program.
+Use macOS or Linux with [uv](https://docs.astral.sh/uv/) and
+[nats-server](https://github.com/nats-io/nats-server/releases) on your PATH.
+On macOS, `brew install nats-server` installs the server. The `nats` CLI is separate.
+For a container-only setup, use [Docker](#docker).
 
 ```sh
 uv sync
 uv run nats-server -v
 ```
 
-Without uv, create a Python 3.12 virtual environment, run
-`pip install -r requirements.txt`, and drop the `uv run` prefix below. To use only
-Docker, skip to [Docker](#docker).
+Without uv, use a Python 3.12 virtual environment, run
+`pip install -r requirements.txt` and omit `uv run` below.
+
+Run these in separate terminals. Wait until the cloud logs `r1 registered`.
+
+```sh
+uv run python -m cloud_service.main
+uv run python -m robot.main
+uv run python -m user.main
+```
+
+### Docker
+
+```sh
+docker compose up --build cloud robot   # terminal 1, wait for r1 registered
+docker compose run --build --rm user    # terminal 2
+docker compose down                     # after the demo
+```
+
+Each program gets its own container. Compose publishes no ports to the host.
 
 ## 2. Demo
 
-Use one terminal for each program.
-
-```sh
-uv run python -m cloud_service.main   # terminal 1
-uv run python -m robot.main           # terminal 2, registers as r1
-uv run python -m user.main            # terminal 3
-```
-
-In terminal 3, type `list`, `connect r1`, `forward`, `stop`, `disconnect` and `quit`.
-You should see this, with new readings every second. Each program also announces that it
-`joined`, which is left out here.
+In the user terminal, try the following commands. The excerpt omits join
+announcements and repeated readings. The first reading can arrive before the
+connection notice because they take different paths.
 
 ```text
 > list
 r1 available
 > connect r1
-[user] linked to both peers
-[user] robot/r1/sensor {"state": 25.5}
 Connected to r1. All three servers are linked.
+[user] robot/r1/sensor {"state": 25.5}
 [user] robot/r1/processed {"state": 25.5, "status": "normal"}
 > forward
 [user] robot/r1/status {"source": "robot", "event": "executed", "command": "forward"}
@@ -54,36 +56,14 @@ Connected to r1. All three servers are linked.
 [user] robot/r1/status {"source": "robot", "event": "executed", "command": "stop"}
 > disconnect
 Session over, user disconnected.
+> quit
 ```
 
-The robot's terminal shows the simulated motors obeying, and the cloud's shows Player
-receiving the same readings and commands.
-
-```text
-[robot] robot/r1/command {"command": "forward"}
-[robot] motors at 1.0
-```
-
-Stop any program with Ctrl+C. Readings keep printing while you type, which can split
-your line on screen but doesn't change what is sent. For a second robot, run
-`ROBOT_ID=r2 uv run python -m robot.main`.
-
-### Docker
-
-This needs no Python or `nats-server` on your machine.
-
-```sh
-docker compose up --build cloud robot   # terminal 1
-docker compose run --build --rm user    # terminal 2, then type the same commands
-docker compose down                     # when you're done
-```
-
-The code is the same. Each program gets its own container and network address, and
-`compose.yaml` sets the addresses. No port is published to your machine.
+Robot logs the motor speed changing from `1.0` to `0.0`. Player logs the same
+commands and readings. Sensor output continues while you type. Ctrl+C stops a
+program. To register another robot, run `ROBOT_ID=r2 uv run python -m robot.main`.
 
 ## 3. Architecture
-
-### Who talks to whom
 
 ```mermaid
 flowchart TB
@@ -95,7 +75,7 @@ flowchart TB
         R[JetBot simulator] --- NR[NATS server]
     end
     subgraph User["User program"]
-        U[Command line] --- NU[NATS server]
+        U[CLI] --- NU[NATS server]
     end
     R -. WebSocket .-> C
     U -. WebSocket .-> C
@@ -104,30 +84,26 @@ flowchart TB
     NR <==> NU
 ```
 
-- **Dashed lines are control.** Registration, heartbeats, listing, connecting and
-  "start or stop your server" go to the cloud as small JSON messages over WebSocket.
-- **Thick lines are data.** The cloud service never forwards a reading or a command.
-
-### What happens on `connect r1`
+WebSockets carry registration, heartbeats, discovery and session control. The
+cloud starts Player's broker on selection, following section 4.3 of the brief.
+Robot and User dial that broker and NATS discovers the remaining direct route.
 
 ```mermaid
 sequenceDiagram
     participant R as Robot
     participant C as Cloud and Player
     participant U as User
-    R->>C: register r1, then a heartbeat every 2 s
+    R->>C: register, then periodic heartbeats
     U->>C: connect r1
-    Note over C: start Player's NATS server
-    C->>R: start, with Player's address
-    C->>U: start, with Player's address
-    Note over R,U: Each starts its own server and dials Player.<br/>NATS shares addresses, so Robot and User link up too.
+    Note over C: Start Player broker
+    C->>R: start with Player address
+    C->>U: start with Player address
+    Note over R,U: Start brokers and wait for peer subscriptions
     R->>C: ready
     U->>C: ready
     C->>R: active
-    Note over R: refuse earlier commands,<br/>check that the motors stop
-    R->>C: accepting
     C->>U: active
-    Note over R,U: Readings and commands flow over NATS.
+    Note over R,U: Publish through local NATS servers
     U->>C: disconnect
     C->>R: stop
     C->>U: stop
@@ -136,212 +112,108 @@ sequenceDiagram
     C->>U: disconnected
 ```
 
-"Ready" means more than linked. NATS drops a message that no server is known to want,
-so each side waits until its own server knows what the other two subscribe to. That is
-why the first reading isn't lost.
+Each broker's `/routez?subs=1` must show both peers and their subscriptions
+before publishing starts. This prevents losing the first reading while routes
+form.
 
-### When the robot may move
+Every topic uses the prefix `robot/{robot_id}/`. Each subscriber logs its messages.
 
-Robot's subscriptions work before the session is active, so it decides for itself when a
-`forward` counts.
-
-- **Not before the session is active.** An earlier `forward` is answered with `rejected`,
-  even if it was still waiting in Robot's queue at that moment. It is never saved for later.
-- **Not once the session is ending.** From the moment Robot is told to stop, loses the
-  cloud or notices a failure, it ignores commands and stops the motors itself.
-- **The user is told last.** Commands and control messages take different paths, so the
-  cloud waits for Robot's `accepting` before it says "Connected". A command sent right
-  after that is accepted.
-- **`stop` is also obeyed before the session is active.**
-
-### How a command reaches the motors
-
-1. `user/main.py` reads `forward` and publishes it to the user's own NATS server.
-2. That server passes it straight to the robot's server, and to Player's.
-3. `robot/core.py` checks the command, and `robot/main.py` calls the simulator.
-4. The robot publishes `executed` on the status topic, and all three see it. This means
-   that the call to the motors returned without an error.
-
-### Where things are
-
-| Path | What it does |
-| --- | --- |
-| `cloud_service/main.py` | Registers robots, answers users, runs one session |
-| `cloud_service/session.py` | One session, from `connect` until every server is gone |
-| `cloud_service/player.py` | Classifies readings |
-| `robot/main.py`, `robot/simulator.py` | The robot's side, and the fake JetBot |
-| `user/main.py` | The command line |
-| `common/mesh.py` | Starts, checks and stops one NATS server |
-| `common/channel.py` | Publishes and subscribes through that server |
-| `common/member.py` | The part of a session that Robot and User share |
-| `*/core.py`, `common/protocol.py` | Rules and message formats, as pure functions |
-
-### Topics
-
-Every topic starts with `robot/{robot_id}/`. Each program prints what it receives.
-
-| Topic | From | To | Example |
+| Topic | Publisher | Subscribers | Example |
 | --- | --- | --- | --- |
 | `sensor` | Robot | Player, User | `{"state": 25.5}` |
 | `processed` | Player | User | `{"state": 25.5, "status": "normal"}` |
-| `command` | User | Robot, Player | `{"command": "forward"}` or `{"command": "stop"}` |
-| `status` | any | all, sender included | `{"source": "robot", "event": "executed", "command": "stop"}` |
+| `command` | User | Robot, Player | `{"command": "stop"}` |
+| `status` | Any | All, including sender | `{"source": "robot", "event": "executed", "command": "stop"}` |
 
-A command may carry an `id`, which the robot repeats in its status. It answers an
-unknown or untimely command with `rejected`, and a motor failure with `failed`.
-
-### Why it is built this way
-
-- **NATS** links servers into a mesh by itself, and is one small program to run.
-- **A WebSocket for control** works before any NATS server exists.
-- **Each program owns its server.** Only a parent can reliably stop and clean up a child
-  process, so the cloud asks and each program stops its own.
-- **Player is part of the cloud program.** The brief allows a component or a process,
-  and classifying a number needs no process of its own. Its NATS server is separate.
-- **No lost message is sent again.** NATS delivers each message at most once, and
-  replaying an old `forward` could be dangerous. The robot answers the commands it
-  handles, so no answer means that a command may not have been carried out.
-
-### When something breaks
-
-A lost server or program, or an error while handling a message, ends the whole session,
-so a partial triangle never looks healthy. Robot orders its motors to stop, each program
-stops its own server, the user is told why, and `connect` works again.
-
-| What happens | How it is noticed |
-| --- | --- |
-| A server won't start, or a port is taken | It never answers with its own name |
-| A server dies | Its parent checks every second |
-| A server freezes or loses a peer | Two failed checks in a row, about 2 to 4 seconds |
-| A link between two servers goes silent, as when a cable is pulled | The servers ping each other every second, so within about 5 seconds |
-| The robot's sensor fails, or a message can't be handled | The error ends the session |
-| The robot freezes or drops off the network | No heartbeat for 6 seconds |
-| The user freezes or drops off the network | Unanswered pings, within about 6 seconds |
-| The cloud goes away | The connection closes, and the robot keeps trying to reconnect |
-
-Motors are the exception, because what matters is whether they stopped.
-
-| What fails | What happens |
-| --- | --- |
-| `forward`, but the motors then stop | The user sees `failed`, and the session goes on |
-| `stop`, or stopping after a failed `forward` | The user sees `failed`, Robot ignores further commands, and the session ends |
-| Stopping at the end of a session | The servers are still cleaned up, and the reason the user sees adds `motors may still be running` |
-
-Robot tries to stop the motors at the start of every session, and won't begin one if
-that fails. The first failure is always named first, and later ones are added to it.
-
-`kill`, `docker stop` and closing the terminal clean up just like Ctrl+C.
+The simulator cycles through eight temperatures in Celsius, one per second.
+Player labels values at or above 30 as `high`. It observes commands as requested
+in section 6.3. Only Robot executes them. An optional command `id` is echoed in
+the status response.
 
 ## 4. Verification
 
-### Tests
-
-Close the demo first, because the tests use the same NATS ports.
+Close the demo before running tests because they use the same local ports.
 
 ```sh
 uv run pytest
 uv run ty check
+# Or in Docker
+docker compose run --build --rm user python -m pytest
 ```
 
-`test_behavior.py` tests the rules with plain values. The other files use real NATS
-servers, sockets and programs. They cover two robots racing for one ID, two users racing
-for one robot, 200 numbered readings reaching both receivers in order, servers killed
-and frozen in the middle of a session, a cloud restart, and motors stopping in each case.
-They also cover commands sent too early or too late, motors that fail or refuse to stop,
-and reports from a connection that isn't part of the session.
+The tests inspect real broker routes, compare 200 readings at both subscribers,
+check the processed payloads and exercise startup, disconnection, hardware faults
+and broker failures.
 
-In Docker, run `docker compose run --build --rm user python -m pytest`.
+### Latency
 
-### Benchmark
-
-This times a command from User to Robot and back. Start the cloud and a robot,
-disconnect any user, and run this in another terminal.
+Start the cloud and robot, wait for registration and disconnect any user.
+The benchmark joins as User.
 
 ```sh
 uv run python -m benchmarks.latency
+BENCH_COMMANDS=1000 uv run python -m benchmarks.latency
 ```
 
-| Result | 100 commands | 1000 commands |
-| --- | --- | --- |
-| Confirmed | 100 | 1000 |
-| Timeouts | 0 | 0 |
-| p50, the typical command | 0.33 ms | 0.30 ms |
-| p95, 95% were at least this fast | 0.44 ms | 0.36 ms |
-| Slowest | 0.47 ms | 0.51 ms |
+One clock measures each `stop` from publication to the matching `executed`
+status, including simulated motor execution. Commands run one at a time after
+ten warm-ups. Percentiles include only confirmed commands. Timeouts are counted
+separately. These are round trips on one computer.
 
-Measured on an Apple M2 with macOS 26.6, Python 3.12.8 and nats-server 2.15.4, with all
-three programs on that computer. In eight runs of 100, p50 was between 0.32 and 0.38 ms.
-In three containers on the same computer, four runs gave 0.37 to 0.44 ms.
+Example runs on an Apple M2 with macOS, Python 3.12.8 and NATS Server 2.15.4,
+with the cloud and robot logs redirected to files.
 
-- The clock starts just before User publishes `stop` and ends when Robot's `executed`
-  status arrives. It is a round trip, measured with one clock, and includes carrying out
-  the command.
-- Commands go one at a time, after 10 that aren't counted. IDs keep a late answer from
-  counting for the wrong command.
-- No real network was involved. Across computers, expect its round trip on top.
+| Commands | Confirmed | Timeouts | Median | p95 | Max |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 100 | 0 | 0.32 ms | 0.46 ms | 0.70 ms |
+| 1,000 | 1,000 | 0 | 0.30 ms | 0.40 ms | 0.64 ms |
 
-## 5. Assumptions and limitations
+## 5. Limits and failure handling
+
+- **One session at a time.** Multiple robots can register. During a session,
+  `list` shows the selected robot as `busy` and the others as `unavailable`.
+- **Trusted local demo.** Native listeners default to loopback. WebSocket and
+  NATS traffic have no authentication or encryption. Use a trusted network.
+- **Live delivery.** Core NATS delivers at most once. Nothing replays a missed
+  command. A reported subscriber overflow ends the session. Without a reply,
+  the operator cannot tell whether a command ran.
+- **Failures.** Missing heartbeats remove a robot. Lost connections, lost broker
+  routes and sensor failures end the session. Each program stops its own broker.
+  If a cable between two brokers is pulled, NATS can take over a minute to notice.
+  Robot retries registration after a cloud restart. A forced kill with
+  `kill -9` can leave a broker running. Check `pgrep -fl 'nats-server --name='`
+  if a port stays occupied.
+- **Motors.** Any motor or sensor error ends the session, and Robot calls `stop`
+  however a session ends. The simulator can't show whether real motors obeyed, and a
+  frozen program can't stop them. Real hardware needs its own watchdog.
 
 ### Assumptions
 
-The brief leaves these open.
+Where the brief leaves something open, a comment starting with `Assumption:` explains our
+choice, next to the code it affects. This lists them all.
 
-- **Player starts when a user connects,** as section 4.3 says, not when the robot starts,
-  as the overview suggests. An idle robot costs nothing but a WebSocket.
-- **Player also receives commands.** Section 6.3 asks for it, although the topic table
-  lists only the robot. Player just observes them.
-- **The three servers link directly to each other.** That is how we read "all three
-  pub/sub servers connect to form a triangular network mesh".
-- **"Every message" means every message while connected.** Each subscriber gets its own
-  copy. Nothing is stored for one that is away, or sent again to one that missed it.
-- **`state` is a temperature in Celsius,** and 30 or more is `high`. The simulator
-  repeats eight fixed values from 25.5 to 31.5.
-- **The five README points** that the brief mentions are not listed in it. We chose the
-  five sections above.
+```sh
+grep -rn -A 4 "Assumption:" --include="*.py" cloud_service common robot user
+```
 
-### Limitations
+The brief also asks this README to cover "five referenced points" without listing them, so
+we chose the five sections above.
 
-- **One session at a time,** across all robots. Any number can register, and a second
-  user is told to try later. Meanwhile `list` shows the robot in use as `busy` and the
-  others as `unavailable`. For more, the cloud would hand out ports for each session
-  and keep sessions by robot ID.
-- **No passwords or encryption.** Everything listens only on this computer by default.
-  Before using a real network, add TLS and credentials to both the WebSocket and NATS.
-- **Not tested on several physical computers,** only on one and in separate containers.
-- **`kill -9` leaves that program's NATS server running.** The next `connect` then says a
-  port may be in use. Find it with `pgrep -fl 'nats-server --name='` and stop it by PID.
-- **Software can't guarantee that the motors stop.** Robot knows that its `stop` call
-  returned, not that the wheels stand still. It can't do anything if the motor controller
-  is broken or the program itself is frozen or killed with `kill -9`. "Robot connection
-  lost" says nothing about the motors either. A real robot needs a watchdog in the motor
-  controller and a physical emergency stop.
+### Settings
 
-## Settings
-
-All are environment variables, and all are optional.
-
-| Variable | Used by | Default |
-| --- | --- | --- |
-| `CLOUD_BIND`, `CLOUD_PORT` | cloud | `127.0.0.1`, `8000` |
-| `CLOUD_URL` | robot, user, benchmark | `ws://127.0.0.1:8000` |
-| `ROBOT_ID` | robot, benchmark | `r1` |
-| `THRESHOLD` | cloud | `30`, readings from here up are `high` |
-| `SENSOR_INTERVAL` | robot | `1` second |
-| `HEARTBEAT_INTERVAL` | robot | `2` seconds |
-| `HEARTBEAT_TIMEOUT` | cloud | `6` seconds |
-| `KEEPALIVE` | all | `2` seconds between connection checks |
-| `RECONNECT_DELAY` | robot | `2` seconds between attempts to reach the cloud |
-| `NATS_BIN` | all | `nats-server` |
-| `NATS_LOG_DIR` | all | `logs`, one server log per role |
-| `ROUTE_BIND` | all | `127.0.0.1`, where servers listen for each other |
-| `PLAYER_HOST` | cloud | `127.0.0.1`, where the others find Player |
-| `BENCH_COMMANDS`, `BENCH_TIMEOUT` | benchmark | `100`, `2` seconds |
+| Environment variable | Default |
+| --- | --- |
+| `CLOUD_BIND`, `CLOUD_PORT` | `127.0.0.1`, `8000` |
+| `CLOUD_URL`, `ROBOT_ID` | `ws://127.0.0.1:8000`, `r1` |
+| `THRESHOLD`, `SENSOR_INTERVAL` | `30`, `1` second |
+| `HEARTBEAT_INTERVAL`, `HEARTBEAT_TIMEOUT` | `2`, `6` seconds |
+| `KEEPALIVE`, `RECONNECT_DELAY` | `2` seconds each |
+| `NATS_LOG_DIR` | `logs` |
+| `ROUTE_BIND`, `PLAYER_HOST` | `127.0.0.1` for both |
+| `BENCH_COMMANDS` | `100` |
 
 | NATS port | Player | Robot | User |
 | --- | --- | --- | --- |
 | Client | 14222 | 14223 | 14224 |
-| Route, server to server | 16222 | 16223 | 16224 |
+| Route | 16222 | 16223 | 16224 |
 | Monitor | 18222 | 18223 | 18224 |
-
-After changing dependencies with `uv add`, regenerate `requirements.txt` with
-`uv export --no-hashes --format requirements-txt -o requirements.txt`.

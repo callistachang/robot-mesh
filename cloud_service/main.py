@@ -1,37 +1,48 @@
 """Connect robots and users, and run at most one session between them.
 
-Assumption: Player starts when a user connects (section 4.3 of the brief), not when
-the robot starts, as its overview suggests.
+Assumption: Player starts when a user connects. Section 1 says it starts with the
+robot, but section 4.3 says it starts with the user. We follow 4.3, because until a user
+connects there is nobody to send the results to.
 """
 
 import asyncio
 import logging
 import os
-import signal
 import sys
+import time
 from contextlib import suppress
-from dataclasses import dataclass, field
 from typing import Any
 
 from websockets.asyncio.server import ServerConnection, serve
-from websockets.exceptions import ConnectionClosed, ConnectionClosedError
+from websockets.exceptions import ConnectionClosed
 
-from cloud_service.core import robot_statuses, why_not_connect, why_not_register
+from cloud_service.core import (
+    find_connection_problem,
+    find_registration_problem,
+    robot_statuses,
+)
 from cloud_service.session import Session
-from common.protocol import KEEPALIVE, ProtocolError, decode, encode
+from common.protocol import ProtocolError, decode, encode
+from common.runtime import KEEPALIVE, install_signal_handlers
 
 HOST = os.getenv("CLOUD_BIND", "127.0.0.1")
 PORT = int(os.getenv("CLOUD_PORT", "8000"))
+# Assumption: the brief gives no timing. Robots send a heartbeat every 2 seconds and are
+# removed after 6 seconds of silence, so a late one does no harm.
 HEARTBEAT_TIMEOUT = float(os.getenv("HEARTBEAT_TIMEOUT", "6"))  # seconds
 
 log = logging.getLogger("cloud")
 
 
-@dataclass
 class Cloud:
-    robots: dict[str, ServerConnection] = field(default_factory=dict)
-    session: Session | None = None
-    session_task: asyncio.Task[None] | None = None
+    def __init__(self) -> None:
+        self.robots: dict[str, ServerConnection] = {}
+        # Assumption: one session at a time, across all robots. The brief wants a Player
+        # for each robot, but doesn't say what a second user gets. One session shows the
+        # whole flow, and a second user is told to try later. To support more, give each
+        # robot its own Session and its own set of ports.
+        self.session: Session | None = None
+        self.session_task: asyncio.Task[None] | None = None
 
     async def handle(self, ws: ServerConnection) -> None:
         """Serve one connection. A robot registers, any other client is a user."""
@@ -54,28 +65,30 @@ class Cloud:
                     case "disconnect":
                         await self._disconnect(ws)
                     case "ready" | "failed" | "stopped":
-                        if session := self._session_of("user", ws):
-                            session.record("user", message)
+                        session = self._session_of("user", ws)
+                        if session:
+                            session.handle_report("user", message)
                     case kind:
                         error = f"unknown message type {kind!r}"
                         await ws.send(encode("error", message=error))
-        except ConnectionClosedError:
-            pass  # the client vanished, the cleanup below is the same
+        except ConnectionClosed:
+            pass  # the client left, and the cleanup below is always the same
         finally:
-            if session := self._session_of("user", ws):
-                session.lost("user")
+            session = self._session_of("user", ws)
+            if session:
+                session.handle_lost_connection("user")
 
     def _busy_robot(self) -> str | None:
         return self.session.robot_id if self.session else None
 
     def _session_of(self, role: str, ws: ServerConnection) -> Session | None:
-        """The session, if this very connection has this role in it."""
+        """The current session, if this connection is its robot or its user."""
         if self.session and self.session.members[role] is ws:
             return self.session
         return None
 
     async def _connect(self, user: ServerConnection, robot_id: Any) -> None:
-        problem = why_not_connect(robot_id, self.robots, self._busy_robot())
+        problem = find_connection_problem(robot_id, self.robots, self._busy_robot())
         if problem:
             await user.send(encode("error", message=problem))
             return
@@ -87,7 +100,8 @@ class Cloud:
         self.session_task = asyncio.create_task(self._run_session(self.session))
 
     async def _disconnect(self, user: ServerConnection) -> None:
-        if session := self._session_of("user", user):
+        session = self._session_of("user", user)
+        if session:
             session.end("user disconnected")
         else:
             await user.send(encode("error", message="you are not connected"))
@@ -101,7 +115,6 @@ class Cloud:
             raise
         except Exception:
             log.exception("session %s crashed", session.id)
-            reason = session.end_reason or reason  # a failed cleanup hides nothing
         finally:
             self.session = None  # before telling the user, who may retry at once
             log.info("session %s over, %s", session.id, reason)
@@ -110,7 +123,7 @@ class Cloud:
 
     async def _serve_robot(self, ws: ServerConnection, robot_id: Any) -> None:
         """Keep a robot listed for as long as its heartbeats arrive."""
-        problem = why_not_register(robot_id, self.robots)
+        problem = find_registration_problem(robot_id, self.robots)
         if problem:
             log.warning("refused a robot, %s", problem)
             await ws.send(encode("error", message=problem))
@@ -118,35 +131,39 @@ class Cloud:
         # No await since the check, so no other robot can have taken the ID.
         self.robots[robot_id] = ws
         log.info("%s registered", robot_id)
-        reason = "disconnected"
+        reason = "cloud shutting down"
         try:
             await ws.send(encode("registered"))
-            await self._read_until_silent(ws)
-        except ConnectionClosedError:
-            reason = "connection lost"
+            await self._read_robot_messages(ws)
+        except ConnectionClosed:
+            reason = "connection closed"
         except TimeoutError:
             reason = "heartbeat expired"
         finally:
             del self.robots[robot_id]
             log.info("%s removed, %s", robot_id, reason)
-            if session := self._session_of("robot", ws):
-                session.lost("robot")
+            session = self._session_of("robot", ws)
+            if session:
+                session.handle_lost_connection("robot")
         await ws.close(reason=reason)  # last, a frozen robot is slow to close
 
-    async def _read_until_silent(self, ws: ServerConnection) -> None:
-        """Read from a robot. TimeoutError if it stays connected but stops beating."""
-        clock = asyncio.get_running_loop().time  # monotonic, unlike the time of day
-        async with asyncio.timeout(HEARTBEAT_TIMEOUT) as deadline:
-            async for raw in ws:
-                try:
-                    message = decode(raw)
-                except ProtocolError as error:
-                    log.warning("ignored a bad message from a robot, %s", error)
-                    continue
-                if message["type"] == "heartbeat":
-                    deadline.reschedule(clock() + HEARTBEAT_TIMEOUT)
-                elif session := self._session_of("robot", ws):
-                    session.record("robot", message)
+    async def _read_robot_messages(self, ws: ServerConnection) -> None:
+        """Runs until the robot leaves. TimeoutError if its heartbeats stop."""
+        last_heartbeat = time.monotonic()
+        while True:
+            time_left = last_heartbeat + HEARTBEAT_TIMEOUT - time.monotonic()
+            raw = await asyncio.wait_for(ws.recv(), time_left)
+            try:
+                message = decode(raw)
+            except ProtocolError as error:
+                log.warning("ignored a bad message from a robot, %s", error)
+                continue
+            if message["type"] == "heartbeat":
+                last_heartbeat = time.monotonic()
+                continue
+            session = self._session_of("robot", ws)
+            if session:
+                session.handle_report("robot", message)
 
 
 async def run() -> None:
@@ -162,12 +179,8 @@ async def run() -> None:
         await server.serve_forever()
 
 
-def main() -> None:
-    # `kill` and a closed terminal should clean up just like Ctrl+C. A program that a
-    # script starts with `&` ignores Ctrl+C, so turn that back on first.
-    signal.signal(signal.SIGINT, signal.default_int_handler)
-    signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
-    signal.signal(signal.SIGHUP, lambda *_: signal.raise_signal(signal.SIGINT))
+if __name__ == "__main__":
+    install_signal_handlers()
     logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
     logging.getLogger("websockets").setLevel(logging.WARNING)
     try:
@@ -176,7 +189,3 @@ def main() -> None:
         pass
     except OSError as error:
         sys.exit(f"[cloud] cannot listen on {HOST}:{PORT}: {error}")
-
-
-if __name__ == "__main__":
-    main()

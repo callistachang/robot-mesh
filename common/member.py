@@ -1,9 +1,8 @@
-"""Robot's and User's part in a session, on instructions from the cloud."""
+"""What Robot and User have in common: joining a session when the cloud says so."""
 
 import asyncio
 import logging
 from contextlib import suppress
-from dataclasses import dataclass, field
 from typing import Any
 
 from websockets.asyncio.client import ClientConnection
@@ -11,105 +10,83 @@ from websockets.exceptions import ConnectionClosed
 
 from common.channel import Channel, open_channel
 from common.protocol import encode
+from common.runtime import run_together, stop_task
 
 
-@dataclass
 class Member:
-    """Keeps a channel open while the cloud wants it open.
-
-    Robot overrides `receive`, `work` and `finish` to add its own behaviour.
-    """
-
-    role: str
-    ws: ClientConnection
-    channel: Channel | None = field(default=None, init=False)  # set once linked
-    active: asyncio.Event = field(default_factory=asyncio.Event, init=False)
-    task: asyncio.Task[None] | None = field(default=None, init=False)
+    def __init__(self, role: str, ws: ClientConnection) -> None:
+        self.role = role
+        self.ws = ws
+        self.channel: Channel | None = None  # only during a session
+        self.active = asyncio.Event()  # set once all three servers are linked
+        self.session_task: asyncio.Task[None] | None = None
 
     async def receive(self, channel: Channel, topic: str, data: bytes) -> None:
-        """React to a message. It has already been logged."""
+        """Handle a message from NATS. Channel has already printed it."""
 
-    async def work(self, channel: Channel) -> None:
-        """Runs while the session is active. If it fails, the session ends."""
-        await asyncio.Event().wait()  # nothing to do but stay
+    async def run_while_active(self, channel: Channel) -> None:
+        """Do this member's own work, such as publishing sensor readings."""
 
-    def finish(self) -> None:
-        """Runs when the session ends. No message reaches `receive` after this.
+    async def handle_cloud_message(self, message: dict[str, Any]) -> None:
+        match message["type"]:
+            case "start":
+                await self.leave_session()
+                self.active.clear()
+                # In the background, so that we can go on listening to the cloud.
+                self.session_task = asyncio.create_task(
+                    self.run_session(
+                        message["session"],
+                        message["robot_id"],
+                        message["player_address"],
+                    )
+                )
+            case "active":
+                self.active.set()
+            case "stop":
+                await self.leave_session()
+                await self.ws.send(encode("stopped", session=message["session"]))
 
-        If it fails, the cloud is told, and our server is stopped all the same.
-        """
+    async def leave_session(self) -> None:
+        """Stop our NATS server and wait until it is gone."""
+        if self.channel:
+            self.channel.open = False
+        if self.session_task:
+            await stop_task(self.session_task)
+            self.session_task = None
 
-    async def start(self, message: dict[str, Any]) -> None:
-        await self.leave()
-        self.active.clear()
-        # In the background, because the caller has to go on reading messages.
-        self.task = asyncio.create_task(
-            self._take_part(message["session"], message["robot_id"], message["seed"])
-        )
-
-    def activate(self) -> None:
-        """Everyone is ready, so publishing may begin."""
-        self.active.set()
-
-    async def stop(self, message: dict[str, Any]) -> None:
-        await self.leave()
-        await self.ws.send(encode("stopped", session=message["session"]))
-
-    async def leave(self) -> None:
-        """Stop our server and wait until it is gone. Safe to call at any time."""
-        if self.task:
-            if self.channel:
-                self.channel.open = False  # at once, the task takes a moment to end
-            self.task.cancel()
-            await asyncio.wait({self.task})
-            self.task = None
-
-    async def _take_part(self, session: str, robot_id: str, seed: str) -> None:
-        """Run our side of the session, clean up, and report anything that failed."""
-        failures: asyncio.Queue[Exception] = asyncio.Queue()
+    async def run_session(
+        self, session: str, robot_id: str, player_address: str
+    ) -> None:
+        """Start our NATS server, take part in the session, and stop the server."""
         try:
             async with open_channel(
-                self.role, session, robot_id, self.receive, failures.put_nowait, seed
+                self.role, session, robot_id, self.receive, player_address
             ) as channel:
-                problems: list[Exception] = []  # in the order they happened
-                try:
-                    async with asyncio.TaskGroup() as group:  # one fails, all stop
-                        group.create_task(_raise_first(failures))
-                        await self._join(channel, group)
-                except* ConnectionClosed:
-                    pass  # the cloud is gone, and whoever reads from it will notice too
-                except* Exception as failed:
-                    problems.extend(failed.exceptions)
-                finally:  # also when we were told to stop, and only `finish` fails
-                    channel.open = False
-                    self.channel = None
-                    try:
-                        self.finish()
-                    except Exception as error:  # the server still has to stop
-                        problems.append(error)
-                    # Before the server stops too. A frozen one takes a while, and
-                    # Robot drives on until the cloud knows that User has failed.
-                    if problems:
-                        await self._report(session, problems)
-        except Exception as error:  # our server did not start, or not stop
-            await self._report(session, [error])
+                await self.take_part(channel)
+        except Exception as error:
+            await self.report_failure(session, error)
 
-    async def _report(self, session: str, problems: list[Exception]) -> None:
-        reason = "; ".join(str(problem) or repr(problem) for problem in problems)
+    async def take_part(self, channel: Channel) -> None:
+        """Link up with the others, then work until something fails or we must stop."""
+        self.channel = channel
+        try:
+            await channel.wait_for_peers()
+            logging.getLogger(self.role).info("linked to both peers")
+            await self.ws.send(encode("ready", session=channel.session))
+            await self.active.wait()
+            await channel.publish_status("joined")
+            await run_together(channel.watch(), self.run_while_active(channel))
+        except Exception as error:
+            # Tell the cloud now, because stopping a frozen NATS server takes a while.
+            await self.report_failure(channel.session, error)
+        finally:
+            channel.open = False
+            self.channel = None
+
+    async def report_failure(self, session: str, error: Exception) -> None:
+        if isinstance(error, ConnectionClosed):
+            return  # the cloud is gone, so there is nobody to tell
+        reason = str(error) or repr(error)
         logging.getLogger(self.role).warning("session failed, %s", reason)
         with suppress(ConnectionClosed):
             await self.ws.send(encode("failed", session=session, reason=reason))
-
-    async def _join(self, channel: Channel, group: asyncio.TaskGroup) -> None:
-        await channel.wait_for_peers()
-        logging.getLogger(self.role).info("linked to both peers")
-        self.channel = channel
-        await self.ws.send(encode("ready", session=channel.session))
-        await self.active.wait()
-        await channel.announce("joined")
-        group.create_task(channel.watch())
-        await self.work(channel)
-
-
-async def _raise_first(failures: asyncio.Queue[Exception]) -> None:
-    raise await failures.get()

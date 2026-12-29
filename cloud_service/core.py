@@ -5,16 +5,17 @@ from collections.abc import Collection
 from common.protocol import is_robot_id
 
 
-def why_not_register(robot_id: object, robots: Collection[str]) -> str | None:
+def find_registration_problem(robot_id: object, robots: Collection[str]) -> str | None:
     """The reason a robot can't register, or None if it can."""
     if not is_robot_id(robot_id):
         return "robot_id must be 1 to 64 letters, digits, '_' or '-'"
     if robot_id in robots:
+        # Assumption: the first robot keeps the ID. A duplicate can't take it over.
         return f"robot {robot_id} is already registered"
     return None
 
 
-def why_not_connect(
+def find_connection_problem(
     robot_id: object, robots: Collection[str], busy_robot: str | None
 ) -> str | None:
     """The reason a user can't start a session with a robot, or None if they can."""

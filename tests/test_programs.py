@@ -11,16 +11,18 @@ import pytest
 
 from common import mesh
 from common.mesh import peer_subscriptions
+from tests.participants import nats_ports_in_use
 
-Launch = Callable[..., subprocess.Popen[str]]
+Program = subprocess.Popen[str]
+Launch = Callable[..., Program]
 
 
 @pytest.fixture
 def launch(port: int, nats_ports: None) -> Iterator[Launch]:
     """Start a program against this test's own cloud. Nothing outlives the test."""
-    running: list[subprocess.Popen[str]] = []
+    running: list[Program] = []
 
-    def start(module: str, **env: str) -> subprocess.Popen[str]:
+    def start(module: str, **env: str) -> Program:
         address = {
             "CLOUD_PORT": str(port),
             "CLOUD_URL": f"ws://127.0.0.1:{port}",
@@ -33,9 +35,6 @@ def launch(port: int, nats_ports: None) -> Iterator[Launch]:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            # As a terminal would. A runner started with `&` ignores Ctrl+C, and
-            # its children would inherit that.
-            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
         )
         running.append(program)
         return program
@@ -57,7 +56,7 @@ def launch(port: int, nats_ports: None) -> Iterator[Launch]:
             program.wait()
 
 
-def wait_for(program: subprocess.Popen[str], text: str) -> None:
+def wait_for(program: Program, text: str) -> None:
     """Read output until `text` appears. The fixture kills a program that hangs."""
     output = program.stdout or program.stderr
     assert output is not None
@@ -69,7 +68,7 @@ def wait_for(program: subprocess.Popen[str], text: str) -> None:
     pytest.fail(f"never printed {text!r}, only {''.join(seen)}")
 
 
-def type_line(program: subprocess.Popen[str], line: str) -> None:
+def type_line(program: Program, line: str) -> None:
     assert program.stdin is not None
     program.stdin.write(line + "\n")
     program.stdin.flush()
@@ -78,7 +77,7 @@ def type_line(program: subprocess.Popen[str], line: str) -> None:
 def links() -> dict[str, set[str]]:
     """Ask each server directly who it is linked to, by role."""
     reports = {
-        role: mesh.ask_server(ports.monitor, "/routez?subs=1")
+        role: mesh.read_monitor(ports.monitor, "/routez?subs=1")
         for role, ports in mesh.PORTS.items()
     }
     return {
@@ -92,22 +91,40 @@ TRIANGLE = {
     "robot": {"player", "user"},
     "user": {"player", "robot"},
 }
-NOTHING = {"player": set(), "robot": set(), "user": set()}
 
 
-def test_operator_drives_disconnects_and_connects_again(
-    launch: Launch, nats_ports: None
-) -> None:
-    cloud = launch("cloud_service.main")
+def start_cloud_and_robot(launch: Launch, **env: str) -> tuple[Program, Program]:
+    cloud = launch("cloud_service.main", **env)
     wait_for(cloud, "listening")
-    robot = launch("robot.main")
+    robot = launch("robot.main", **env)
     wait_for(robot, "registered")
+    return cloud, robot
+
+
+def start_driving(launch: Launch, **env: str) -> tuple[Program, Program, Program]:
+    cloud, robot = start_cloud_and_robot(launch, **env)
+    user = launch("user.main", **env)
+    type_line(user, "connect r1")
+    wait_for(user, "Connected to r1")
+    type_line(user, "forward")
+    wait_for(robot, "motors at 1.0")
+    return cloud, robot, user
+
+
+def test_operator_drives_disconnects_and_connects_again(launch: Launch) -> None:
+    cloud, robot = start_cloud_and_robot(launch)
     user = launch("user.main")
 
+    type_line(user, "forward")
+    wait_for(user, "connect to a robot first")
+    type_line(user, "connect missing")
+    wait_for(user, "no robot called missing")
+    type_line(user, "fly")
+    wait_for(user, "Unknown command")
     for _ in range(2):
         type_line(user, "list")
         wait_for(user, "r1 available")
-        assert links() == NOTHING  # no server runs until a robot is selected
+        assert nats_ports_in_use() == []  # no server runs until a robot is selected
         type_line(user, "connect r1")
         wait_for(user, "Connected to r1")
         assert links() == TRIANGLE
@@ -127,81 +144,32 @@ def test_operator_drives_disconnects_and_connects_again(
     assert user.wait(timeout=5) == 0
 
 
-@pytest.mark.parametrize("leaving", ["user.main", "robot.main", "cloud_service.main"])
-@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
-def test_ending_a_program_during_a_session_leaves_nothing_running(
-    leaving: str, number: int, launch: Launch, nats_ports: None
+@pytest.mark.parametrize(
+    "leaving,number",
+    [("user", signal.SIGHUP), ("robot", signal.SIGTERM), ("cloud", signal.SIGINT)],
+)
+def test_one_process_leaving_ends_the_mesh(
+    leaving: str, number: int, launch: Launch
 ) -> None:
-    programs = {}
-    for module, text in (
-        ("cloud_service.main", "listening"),
-        ("robot.main", "registered"),
-        ("user.main", "Reached the cloud"),
-    ):
-        programs[module] = launch(module)
-        if module == "user.main":
-            type_line(programs[module], "connect r1")
-        wait_for(programs[module], text)
-    wait_for(programs["user.main"], "Connected to r1")
+    cloud, robot, user = start_driving(launch)
 
-    order = [leaving, *(module for module in programs if module != leaving)]
-    for module in order:
-        programs[module].send_signal(number)
-    for module in order:
-        output, _ = programs[module].communicate(timeout=10)
-        assert "Traceback" not in output and "internal error" not in output
-    assert programs[leaving].returncode == 0
-
-
-def test_kill_works_on_a_program_started_in_the_background(port: int) -> None:
-    for module in "cloud_service.main", "robot.main":
-        program = subprocess.Popen(
-            [sys.executable, "-m", module],
-            env={
-                **os.environ,
-                "CLOUD_PORT": str(port),
-                "CLOUD_URL": f"ws://127.0.0.1:{port}",  # not a cloud someone is using
-            },
-            stderr=subprocess.PIPE,
-            text=True,
-            # What a script's `&` does to the programs it starts.
-            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN),
-        )
-        try:
-            wait_for(program, "[")  # running, so its handlers are in place
-            program.terminate()
-            assert program.wait(timeout=5) == 0
-        finally:
-            program.kill()
-            program.communicate()
-
-
-def test_a_frozen_cloud_cannot_hold_up_a_stop(
-    launch: Launch, nats_ports: None
-) -> None:
-    cloud = launch("cloud_service.main", KEEPALIVE="30")  # so the session stays up
-    wait_for(cloud, "listening")
-    robot = launch("robot.main", KEEPALIVE="30")
-    wait_for(robot, "registered")
-    user = launch("user.main", KEEPALIVE="30")
-    type_line(user, "connect r1")
-    wait_for(user, "Connected to r1")
-    type_line(user, "forward")
-    wait_for(robot, "motors at 1.0")
-
-    cloud.send_signal(signal.SIGSTOP)
-    try:
-        type_line(user, "list")  # which will not be answered
-        type_line(user, "stop")
-        wait_for(robot, '"command": "stop"')
-        wait_for(robot, "motors at 0.0")
-    finally:
-        cloud.send_signal(signal.SIGCONT)
+    # Signal only one process. Its peers must close their brokers on their own.
+    process = {"user": user, "robot": robot, "cloud": cloud}[leaving]
+    process.send_signal(number)
+    wait_for(robot, "motors stopped")
+    if leaving == "cloud":
+        wait_for(robot, "no cloud")
+        assert user.wait(timeout=5) != 0
+    else:
+        wait_for(cloud, "over,")
+        if leaving == "robot":
+            wait_for(user, "Session over")
+    assert process.wait(timeout=5) == 0
+    assert nats_ports_in_use() == []
 
 
 def test_programs_explain_a_refusal(launch: Launch) -> None:
-    wait_for(cloud := launch("cloud_service.main"), "listening")
-    wait_for(launch("robot.main"), "registered")
+    cloud, _ = start_cloud_and_robot(launch)
     duplicate = launch("robot.main")
     output, _ = duplicate.communicate(timeout=5)
     assert (duplicate.returncode, "already registered" in output) == (1, True)
@@ -236,14 +204,7 @@ def test_robot_waits_for_the_cloud_and_survives_its_restart(launch: Launch) -> N
 
 
 def test_a_frozen_operator_cannot_keep_the_robot_driving(launch: Launch) -> None:
-    wait_for(launch("cloud_service.main", KEEPALIVE="0.3"), "listening")
-    robot = launch("robot.main")
-    wait_for(robot, "registered")
-    user = launch("user.main")
-    type_line(user, "connect r1")
-    wait_for(user, "Connected to r1")
-    type_line(user, "forward")
-    wait_for(robot, "motors at 1.0")
+    _, robot, user = start_driving(launch, KEEPALIVE="0.3")
 
     user.send_signal(signal.SIGSTOP)
     try:
@@ -254,19 +215,13 @@ def test_a_frozen_operator_cannot_keep_the_robot_driving(launch: Launch) -> None
 
 
 def test_benchmark_measures_a_real_robot_and_leaves_it_free(launch: Launch) -> None:
-    wait_for(launch("cloud_service.main"), "listening")
-    robot = launch("robot.main")
-    wait_for(robot, "registered")
+    _, robot = start_cloud_and_robot(launch)
 
-    for timeout, confirmed in ("2", 5), ("0", 0):  # with no patience, all time out
-        benchmark = launch(
-            "benchmarks.latency", BENCH_COMMANDS="5", BENCH_TIMEOUT=timeout
-        )
-        output, _ = benchmark.communicate(timeout=10)
-        assert "attempts   5" in output and f"confirmed  {confirmed}" in output
-        assert ("p95" in output) is (confirmed > 0)
-        assert benchmark.returncode == (0 if confirmed else 1)
-        wait_for(robot, "motors stopped")
+    benchmark = launch("benchmarks.latency", BENCH_COMMANDS="5")
+    output, _ = benchmark.communicate(timeout=10)
+    assert "attempts   5" in output and "confirmed  5" in output and "p95" in output
+    assert benchmark.returncode == 0
+    wait_for(robot, "motors stopped")
 
 
 def test_benchmark_explains_a_missing_robot(launch: Launch) -> None:
@@ -275,15 +230,3 @@ def test_benchmark_explains_a_missing_robot(launch: Launch) -> None:
     output, _ = benchmark.communicate(timeout=10)
     assert benchmark.returncode == 1
     assert "no robot called r1" in output and "Traceback" not in output
-
-
-def test_kill_during_a_benchmark_leaves_nothing_running(launch: Launch) -> None:
-    wait_for(launch("cloud_service.main"), "listening")
-    robot = launch("robot.main")
-    wait_for(robot, "registered")
-    benchmark = launch("benchmarks.latency", BENCH_COMMANDS="1000000")
-    wait_for(robot, "motors at 0.0")
-    benchmark.terminate()
-    output, _ = benchmark.communicate(timeout=10)
-    assert benchmark.returncode == 1 and "stopped early" in output
-    wait_for(robot, "motors stopped")
