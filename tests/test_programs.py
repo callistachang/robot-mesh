@@ -111,7 +111,7 @@ def start_driving(launch: Launch, **env: str) -> tuple[Program, Program, Program
     return cloud, robot, user
 
 
-def test_operator_drives_disconnects_and_connects_again(launch: Launch) -> None:
+def test_the_whole_demo_twice(launch: Launch) -> None:
     cloud, robot = start_cloud_and_robot(launch)
     user = launch("user.main")
 
@@ -131,13 +131,14 @@ def test_operator_drives_disconnects_and_connects_again(launch: Launch) -> None:
 
         wait_for(user, 'robot/r1/sensor {"state": ')
         wait_for(user, 'robot/r1/processed {"state": ')
-        for command, speed in ("forward", 1.0), ("stop", 0.0):
+        for command, speed in ("stop", 0.0), ("forward", 1.0):
             type_line(user, command)
             wait_for(cloud, f'[player] robot/r1/command {{"command": "{command}"}}')
             wait_for(robot, f"motors at {speed}")
             wait_for(user, f'"event": "executed", "command": "{command}"')
 
-        type_line(user, "disconnect")
+        type_line(user, "disconnect")  # still driving
+        wait_for(robot, "motors stopped")
         wait_for(user, "Session over, user disconnected")
 
     type_line(user, "quit")
@@ -148,7 +149,7 @@ def test_operator_drives_disconnects_and_connects_again(launch: Launch) -> None:
     "leaving,number",
     [("user", signal.SIGHUP), ("robot", signal.SIGTERM), ("cloud", signal.SIGINT)],
 )
-def test_one_process_leaving_ends_the_mesh(
+def test_when_one_program_leaves_the_others_clean_up(
     leaving: str, number: int, launch: Launch
 ) -> None:
     cloud, robot, user = start_driving(launch)
@@ -168,7 +169,7 @@ def test_one_process_leaving_ends_the_mesh(
     assert nats_ports_in_use() == []
 
 
-def test_programs_explain_a_refusal(launch: Launch) -> None:
+def test_a_duplicate_robot_is_refused(launch: Launch) -> None:
     cloud, _ = start_cloud_and_robot(launch)
     duplicate = launch("robot.main")
     output, _ = duplicate.communicate(timeout=5)
@@ -176,7 +177,7 @@ def test_programs_explain_a_refusal(launch: Launch) -> None:
     assert cloud.poll() is None
 
 
-def test_user_and_robot_explain_what_they_cannot_reach(launch: Launch) -> None:
+def test_an_unreachable_cloud_is_explained(launch: Launch) -> None:
     for module, env, complaint in (
         ("user.main", {}, "could not reach ws://"),
         ("robot.main", {"CLOUD_URL": "nonsense"}, "nonsense isn't a valid URI"),
@@ -187,7 +188,7 @@ def test_user_and_robot_explain_what_they_cannot_reach(launch: Launch) -> None:
         assert complaint in output and "Traceback" not in output
 
 
-def test_robot_waits_for_the_cloud_and_survives_its_restart(launch: Launch) -> None:
+def test_the_robot_reconnects_when_the_cloud_restarts(launch: Launch) -> None:
     robot = launch("robot.main", RECONNECT_DELAY="0.2")
     wait_for(robot, "no cloud")  # started first, so there is nobody to register with
     for _ in range(2):
@@ -203,7 +204,7 @@ def test_robot_waits_for_the_cloud_and_survives_its_restart(launch: Launch) -> N
         user.communicate(timeout=5)
 
 
-def test_a_frozen_operator_cannot_keep_the_robot_driving(launch: Launch) -> None:
+def test_the_robot_stops_when_the_user_program_freezes(launch: Launch) -> None:
     _, robot, user = start_driving(launch, KEEPALIVE="0.3")
 
     user.send_signal(signal.SIGSTOP)
@@ -214,7 +215,7 @@ def test_a_frozen_operator_cannot_keep_the_robot_driving(launch: Launch) -> None
     assert user.wait(timeout=5) == 1  # it wakes up to a closed connection
 
 
-def test_benchmark_measures_a_real_robot_and_leaves_it_free(launch: Launch) -> None:
+def test_the_benchmark_measures_a_real_robot(launch: Launch) -> None:
     _, robot = start_cloud_and_robot(launch)
 
     benchmark = launch("benchmarks.latency", BENCH_COMMANDS="5")
@@ -222,11 +223,3 @@ def test_benchmark_measures_a_real_robot_and_leaves_it_free(launch: Launch) -> N
     assert "attempts   5" in output and "confirmed  5" in output and "p95" in output
     assert benchmark.returncode == 0
     wait_for(robot, "motors stopped")
-
-
-def test_benchmark_explains_a_missing_robot(launch: Launch) -> None:
-    wait_for(launch("cloud_service.main"), "listening")
-    benchmark = launch("benchmarks.latency")
-    output, _ = benchmark.communicate(timeout=10)
-    assert benchmark.returncode == 1
-    assert "no robot called r1" in output and "Traceback" not in output

@@ -88,6 +88,11 @@ WebSockets carry registration, heartbeats, discovery and session control. The
 cloud starts Player's broker on selection, following section 4.3 of the brief.
 Robot and User dial that broker and NATS discovers the remaining direct route.
 
+We chose NATS because its servers can link to each other directly. Robot and User
+only need Player's address, and NATS connects them to each other. That is the
+triangle the brief asks for, with no code of ours to forward messages. It is also
+one small program with nothing else to install or configure.
+
 ```mermaid
 sequenceDiagram
     participant R as Robot
