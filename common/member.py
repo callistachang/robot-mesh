@@ -37,6 +37,7 @@ class Member:
                     self.run_session(
                         message["session"],
                         message["robot_id"],
+                        message["slot"],
                         message["player_address"],
                     )
                 )
@@ -55,12 +56,12 @@ class Member:
             self.session_task = None
 
     async def run_session(
-        self, session: str, robot_id: str, player_address: str
+        self, session: str, robot_id: str, slot: int, player_address: str
     ) -> None:
         """Start our NATS server, take part in the session, and stop the server."""
         try:
             async with open_channel(
-                self.role, session, robot_id, self.receive, player_address
+                self.role, session, robot_id, slot, self.receive, player_address
             ) as channel:
                 await self.take_part(channel)
         except Exception as error:

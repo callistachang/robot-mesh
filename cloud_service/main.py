@@ -1,4 +1,4 @@
-"""Connect robots and users, and run at most one session between them.
+"""Connect robots and users, and run a session with its own Player for each pair.
 
 Assumption: Player starts when a user connects, not when the robot does. Until then
 there is nobody to send the results to.
@@ -18,6 +18,7 @@ from websockets.exceptions import ConnectionClosed
 from cloud_service.core import (
     find_connection_problem,
     find_registration_problem,
+    lowest_free_slot,
     robot_statuses,
 )
 from cloud_service.session import Session
@@ -36,11 +37,10 @@ log = logging.getLogger("cloud")
 class Cloud:
     def __init__(self) -> None:
         self.robots: dict[str, ServerConnection] = {}
-        # Assumption: one session at a time, across all robots. A second user is told to
-        # try later. To support more, give each robot its own Session and its own set
-        # of ports.
-        self.session: Session | None = None
-        self.session_task: asyncio.Task[None] | None = None
+        # Assumption: a robot takes one user at a time, so that two people can't give it
+        # conflicting commands. A second user is told to try later.
+        self.sessions: dict[str, Session] = {}  # by robot ID
+        self.session_tasks: set[asyncio.Task[None]] = set()
 
     async def handle(self, ws: ServerConnection) -> None:
         """Serve one connection. A robot registers, any other client is a user."""
@@ -56,7 +56,7 @@ class Cloud:
                         await self._serve_robot(ws, message.get("robot_id"))
                         return
                     case "list":
-                        robots = robot_statuses(self.robots, self._busy_robot())
+                        robots = robot_statuses(self.robots, self.sessions)
                         await ws.send(encode("robots", robots=robots))
                     case "connect":
                         await self._connect(ws, message.get("robot_id"))
@@ -76,26 +76,30 @@ class Cloud:
             if session:
                 session.handle_lost_connection("user")
 
-    def _busy_robot(self) -> str | None:
-        return self.session.robot_id if self.session else None
-
     def _session_of(self, role: str, ws: ServerConnection) -> Session | None:
-        """The current session, if this connection is its robot or its user."""
-        if self.session and self.session.members[role] is ws:
-            return self.session
+        """The session that this connection is the robot or the user of, if any."""
+        for session in self.sessions.values():
+            if session.members[role] is ws:
+                return session
         return None
 
     async def _connect(self, user: ServerConnection, robot_id: Any) -> None:
-        problem = find_connection_problem(robot_id, self.robots, self._busy_robot())
+        current = self._session_of("user", user)
+        problem = find_connection_problem(
+            robot_id, self.robots, self.sessions, current.robot_id if current else None
+        )
         if problem:
             await user.send(encode("error", message=problem))
             return
-        # No await since the check, so no other user can have taken the session.
+        # No await since the check, so no other user can have taken the robot or slot.
+        slot = lowest_free_slot({session.slot for session in self.sessions.values()})
         members = {"robot": self.robots[robot_id], "user": user}
-        self.session = Session(robot_id, members)
-        log.info("session %s starting with %s", self.session.id, robot_id)
+        session = self.sessions[robot_id] = Session(robot_id, slot, members)
+        log.info("session %s starting with %s", session.id, robot_id)
         # A task of its own, because this connection must go on reading.
-        self.session_task = asyncio.create_task(self._run_session(self.session))
+        task = asyncio.create_task(self._run_session(session))
+        self.session_tasks.add(task)  # asyncio itself keeps only a weak reference
+        task.add_done_callback(self.session_tasks.discard)
 
     async def _disconnect(self, user: ServerConnection) -> None:
         session = self._session_of("user", user)
@@ -114,7 +118,9 @@ class Cloud:
         except Exception:
             log.exception("session %s crashed", session.id)
         finally:
-            self.session = None  # before telling the user, who may retry at once
+            del self.sessions[
+                session.robot_id
+            ]  # before telling the user, who may retry at once
             log.info("session %s over, %s", session.id, reason)
         with suppress(ConnectionClosed):
             await session.members["user"].send(encode("disconnected", reason=reason))

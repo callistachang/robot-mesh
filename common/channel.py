@@ -22,6 +22,7 @@ class Channel:
     role: str
     session: str
     robot_id: str
+    ports: mesh.Ports
     server: Process
     client: Client
     open: bool = True  # messages are ignored once this is False
@@ -29,12 +30,20 @@ class Channel:
     failed: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def wait_for_peers(self) -> None:
-        await mesh.wait_for_peers(self.role, self.session, self.robot_id)
+        await mesh.wait_for_peers(
+            self.role, self.session, self.robot_id, self.ports.monitor
+        )
 
     async def watch(self) -> None:
         """Run until a server, a link or a message handler fails, then raise why."""
         await run_together(
-            mesh.watch_links(self.server, self.role, self.session, self.robot_id),
+            mesh.watch_links(
+                self.server,
+                self.role,
+                self.session,
+                self.robot_id,
+                self.ports.monitor,
+            ),
             self.wait_for_error(),
         )
 
@@ -63,6 +72,7 @@ async def open_channel(
     role: str,
     session: str,
     robot_id: str,
+    slot: int,
     receive: Receive,
     player_address: str | None = None,
 ) -> AsyncGenerator[Channel]:
@@ -71,6 +81,7 @@ async def open_channel(
     Use it with `async with`, which also stops the server at the end.
     """
     log = logging.getLogger(role)
+    ports = mesh.ports_for(role, slot)
     channel: Channel | None = None
 
     async def on_error(error: Exception) -> None:
@@ -87,10 +98,12 @@ async def open_channel(
         if channel and channel.open:
             await receive(channel, message.subject.rsplit("/", 1)[1], message.data)
 
-    async with mesh.nats_server(role, session, player_address) as server:
-        url = f"nats://{mesh.HOST}:{mesh.PORTS[role].client}"
+    async with mesh.nats_server(
+        role, session, robot_id, ports, player_address
+    ) as server:
+        url = f"nats://{mesh.HOST}:{ports.client}"
         client = await nats.connect(url, allow_reconnect=False, error_cb=on_error)
-        channel = Channel(role, session, robot_id, server, client)
+        channel = Channel(role, session, robot_id, ports, server, client)
         try:
             for topic in mesh.TOPICS[role]:
                 subject = f"robot/{robot_id}/{topic}"

@@ -78,7 +78,7 @@ def test_a_robot_without_heartbeats_is_removed(monkeypatch: pytest.MonkeyPatch) 
 # Sessions
 
 
-def test_only_one_of_two_users_gets_the_session(nats_ports: None) -> None:
+def test_only_one_of_two_users_gets_the_robot(nats_ports: None) -> None:
     async def scenario() -> None:
         async with running_cloud() as url, running_robot(url):
             async with operator(url) as one, operator(url) as two:
@@ -86,6 +86,45 @@ def test_only_one_of_two_users_gets_the_session(nats_ports: None) -> None:
                     one.ask("connect", robot_id="r1"), two.ask("connect", robot_id="r1")
                 )
                 assert sorted(a["type"] for a in answers) == ["active", "error"]
+
+    asyncio.run(scenario())
+
+
+def test_each_robot_has_its_own_session_and_player(nats_ports: None) -> None:
+    async def scenario() -> None:
+        async with (
+            running_cloud() as url,
+            running_robot(url, "r1") as first,
+            running_robot(url, "r2") as second,
+            operator(url) as one,
+            operator(url) as two,
+        ):
+            # Together, so that both sessions start at the same moment.
+            answers = await asyncio.gather(
+                one.ask("connect", robot_id="r1"), two.ask("connect", robot_id="r2")
+            )
+            assert [answer["type"] for answer in answers] == ["active", "active"]
+            assert await one.robots() == {"r1": "busy", "r2": "busy"}
+            answer = await one.ask("connect", robot_id="r2")
+            assert "your session with r1 is still open" in answer["message"]
+
+            # A command only reaches the robot that its user selected.
+            assert (await two.command(command="forward"))["event"] == "executed"
+            assert (first.left_motor.value, second.left_motor.value) == (0, 1)
+            while not one.statuses.empty():
+                assert one.statuses.get_nowait()["event"] == "joined"
+
+            # One session failing leaves the other one running.
+            signal_server("player", signal.SIGKILL, "r1")
+            assert "player failed" in (await one.answer())["reason"]
+            assert await one.robots() == {"r1": "available", "r2": "busy"}
+            assert second.left_motor.value == 1
+            assert (await two.command(command="stop"))["event"] == "executed"
+
+            # And the freed ports can be used again next to it.
+            assert (await one.ask("connect", robot_id="r1"))["type"] == "active"
+            assert (await one.command(command="forward"))["event"] == "executed"
+            assert (first.left_motor.value, second.left_motor.value) == (1, 0)
 
     asyncio.run(scenario())
 
@@ -102,7 +141,7 @@ def test_a_failed_start_is_explained_and_can_be_retried(
             assert "no-such-program" in answer["reason"]
 
             for role in "player", "robot":
-                port = mesh.PORTS[role].monitor
+                port = mesh.ports_for(role, 0).monitor
                 with socket.create_server((mesh.HOST, port)):
                     answer = await user.ask("connect", robot_id="r1")
                 assert answer["type"] == "disconnected"

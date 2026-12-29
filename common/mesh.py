@@ -32,12 +32,13 @@ class Ports:
     monitor: int
 
 
-# The three servers may share one machine, so every port is different.
-PORTS = {
+# The first session's ports. All servers may share one machine, so every port differs.
+BASE_PORTS = {
     "player": Ports(14222, 16222, 18222),
     "robot": Ports(14223, 16223, 18223),
     "user": Ports(14224, 16224, 18224),
 }
+PORT_STEP = 10  # how far apart the ports of two sessions are
 
 # Assumption: Player also receives commands, so it sees exactly what Robot sees. Only
 # Robot acts on them.
@@ -52,20 +53,34 @@ class ServerError(RuntimeError):
     """Our nats-server did not start, died, or can't see the other two."""
 
 
-def player_address() -> str:
+def ports_for(role: str, slot: int) -> Ports:
+    """This role's ports. Sessions that run at the same time have different slots."""
+    base = BASE_PORTS[role]
+    shift = slot * PORT_STEP
+    return Ports(base.client + shift, base.route + shift, base.monitor + shift)
+
+
+def log_path(role: str, robot_id: str) -> Path:
+    return LOG_DIR / f"{role}-{robot_id}.log"
+
+
+def player_address(slot: int) -> str:
     """The one address Robot and User are given.
 
     Both connect to Player, and NATS then tells them each other's address.
     """
-    return f"nats://{PLAYER_HOST}:{PORTS['player'].route}"
+    return f"nats://{PLAYER_HOST}:{ports_for('player', slot).route}"
 
 
 @asynccontextmanager
 async def nats_server(
-    role: str, session: str, player_address: str | None = None
+    role: str,
+    session: str,
+    robot_id: str,
+    ports: Ports,
+    player_address: str | None = None,
 ) -> AsyncGenerator[Process]:
     """Run this role's nats-server for the duration of an `async with` block."""
-    ports = PORTS[role]
     args = [
         f"--name={role}-{session}",
         f"--cluster_name={session}",
@@ -79,24 +94,25 @@ async def nats_server(
         args.append(f"--routes={player_address}")
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(LOG_DIR / f"{role}.log", "ab") as log:
+    log_file = log_path(role, robot_id)
+    with open(log_file, "ab") as log:
         # In its own process group, or Ctrl+C in the terminal would hit the server
         # directly and it would vanish before we are done with it.
         server = await asyncio.create_subprocess_exec(
             NATS_BIN, *args, stderr=log, process_group=0
         )
     try:
-        await _wait_until_ready(server, role, session)
+        await _wait_until_ready(server, f"{role}-{session}", ports.monitor, log_file)
         yield server
     finally:
         await _stop(server)
 
 
-async def _wait_until_ready(server: Process, role: str, session: str) -> None:
+async def _wait_until_ready(
+    server: Process, name: str, port: int, log_file: Path
+) -> None:
     """Wait until our own server says it is healthy."""
-    name = f"{role}-{session}"
-    port = PORTS[role].monitor
-    advice = f"See {LOG_DIR / role}.log, one of its ports may be in use"
+    advice = f"See {log_file}, one of its ports may be in use"
     deadline = time.monotonic() + STARTUP_TIMEOUT
     while time.monotonic() < deadline:
         if server.returncode is not None:
@@ -127,13 +143,12 @@ async def _stop(server: Process) -> None:
             await server.wait()
 
 
-async def wait_for_peers(role: str, session: str, robot_id: str) -> None:
+async def wait_for_peers(role: str, session: str, robot_id: str, port: int) -> None:
     """Wait until our server knows what the other two subscribe to.
 
     NATS silently drops a message that nobody is known to want, so publishing
     any earlier could lose it.
     """
-    port = PORTS[role].monitor
     absent = []
     deadline = time.monotonic() + LINK_TIMEOUT
     while time.monotonic() < deadline:
@@ -145,20 +160,21 @@ async def wait_for_peers(role: str, session: str, robot_id: str) -> None:
     raise ServerError(f"{role}-{session} can't see {', '.join(absent)}")
 
 
-async def watch_links(server: Process, role: str, session: str, robot_id: str) -> None:
+async def watch_links(
+    server: Process, role: str, session: str, robot_id: str, port: int
+) -> None:
     """Check our server every second, and raise once something is wrong.
 
     A frozen server stays alive but stops answering. One bad check is forgiven.
     """
     name = f"{role}-{session}"
-    port = PORTS[role].monitor
     failures = 0
     while True:
         await asyncio.sleep(HEALTH_INTERVAL)
         if server.returncode is not None:
             raise ServerError(
                 f"{name} exited unexpectedly with code {server.returncode}. "
-                f"See {LOG_DIR / role}.log"
+                f"See {log_path(role, robot_id)}"
             )
         routez = await asyncio.to_thread(read_monitor, port, "/routez?subs=1")
         absent = find_missing_peers(role, session, robot_id, routez)

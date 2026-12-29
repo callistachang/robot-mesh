@@ -77,8 +77,8 @@ def type_line(program: Program, line: str) -> None:
 def links() -> dict[str, set[str]]:
     """Ask each server directly who it is linked to, by role."""
     reports = {
-        role: mesh.read_monitor(ports.monitor, "/routez?subs=1")
-        for role, ports in mesh.PORTS.items()
+        role: mesh.read_monitor(mesh.ports_for(role, 0).monitor, "/routez?subs=1")
+        for role in mesh.BASE_PORTS
     }
     return {
         role: {name.split("-")[0] for name in peer_subscriptions(report)}

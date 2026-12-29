@@ -26,9 +26,12 @@ log = logging.getLogger("cloud")
 
 
 class Session:
-    def __init__(self, robot_id: str, members: dict[str, ServerConnection]) -> None:
+    def __init__(
+        self, robot_id: str, slot: int, members: dict[str, ServerConnection]
+    ) -> None:
         self.id = secrets.token_hex(4)
         self.robot_id = robot_id
+        self.slot = slot  # decides which ports the three servers use
         self.members = members  # the WebSockets of "robot" and "user"
         self.ready = {"robot": asyncio.Event(), "user": asyncio.Event()}
         self.stopped = {"robot": asyncio.Event(), "user": asyncio.Event()}
@@ -61,7 +64,7 @@ class Session:
         """Run the session until something ends it, and return the reason."""
         try:
             async with open_channel(
-                "player", self.id, self.robot_id, player.receive
+                "player", self.id, self.robot_id, self.slot, player.receive
             ) as channel:
                 # Player's server is running now, so the others can connect to it.
                 task = asyncio.create_task(self.connect_members(channel))
@@ -83,7 +86,8 @@ class Session:
                     "start",
                     session=self.id,
                     robot_id=self.robot_id,
-                    player_address=mesh.player_address(),
+                    slot=self.slot,
+                    player_address=mesh.player_address(self.slot),
                 )
             if not await self.wait_for_both(self.ready, READY_TIMEOUT):
                 late = [role for role in self.ready if not self.ready[role].is_set()]
@@ -117,6 +121,6 @@ class Session:
         except TimeoutError:
             return False
 
-    async def send_to(self, role: str, kind: str, **fields: str) -> None:
+    async def send_to(self, role: str, kind: str, **fields: Any) -> None:
         with suppress(ConnectionClosed):  # the cloud notices a lost connection itself
             await self.members[role].send(encode(kind, **fields))

@@ -1,15 +1,18 @@
 """The rules, tested as plain values. No servers, sockets or waiting."""
 
+from dataclasses import astuple
+
 import pytest
 
 from benchmarks.latency import percentile, report
 from cloud_service.core import (
     find_connection_problem,
     find_registration_problem,
+    lowest_free_slot,
     robot_statuses,
 )
 from cloud_service.player import process
-from common.mesh import find_missing_peers
+from common.mesh import BASE_PORTS, find_missing_peers, ports_for
 from common.protocol import ProtocolError, decode
 
 # Player
@@ -53,24 +56,41 @@ def test_a_robot_needs_a_valid_and_unused_id(
 
 
 @pytest.mark.parametrize(
-    "robot_id, busy_robot, problem",
+    "robot_id, current_robot, problem",
     [
-        ("r1", None, None),
+        ("r2", None, None),  # r1 being busy doesn't matter
         ("r9", None, "no robot called r9 is connected"),
-        ("r1", "r1", "busy with a session on r1, try again later"),
-        ("r2", "r1", "busy with a session on r1, try again later"),
+        ("r1", None, "r1 is busy with another user, try again later"),
+        ("r2", "r1", "your session with r1 is still open, disconnect first"),
     ],
 )
-def test_a_user_can_connect_to_a_known_robot_when_no_session_is_running(
-    robot_id: str, busy_robot: str | None, problem: str | None
+def test_a_user_can_connect_to_one_free_robot(
+    robot_id: str, current_robot: str | None, problem: str | None
 ) -> None:
-    assert find_connection_problem(robot_id, {"r1", "r2"}, busy_robot) == problem
+    robots, busy = {"r1", "r2"}, {"r1"}
+    assert find_connection_problem(robot_id, robots, busy, current_robot) == problem
 
 
 def test_list_shows_which_robots_can_be_connected_to() -> None:
     robots = {"r2", "r1"}
-    assert robot_statuses(robots, None) == {"r1": "available", "r2": "available"}
-    assert robot_statuses(robots, "r1") == {"r1": "busy", "r2": "unavailable"}
+    assert robot_statuses(robots, set()) == {"r1": "available", "r2": "available"}
+    assert robot_statuses(robots, {"r1"}) == {"r1": "busy", "r2": "available"}
+
+
+def test_sessions_that_overlap_never_share_a_port() -> None:
+    assert [lowest_free_slot(used) for used in (set(), {0}, {1}, {0, 1})] == [
+        0,
+        1,
+        0,
+        2,
+    ]
+    ports = [
+        port
+        for slot in range(100)
+        for role in BASE_PORTS
+        for port in astuple(ports_for(role, slot))
+    ]
+    assert len(set(ports)) == len(ports)
 
 
 # Messages and links

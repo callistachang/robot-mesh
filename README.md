@@ -55,7 +55,7 @@ uv run python -m robot.main
 uv run python -m user.main
 ```
 
-To add a second Robot:
+To add a second Robot, which another User can drive at the same time:
 
 ```sh
 ROBOT_ID=r2 uv run python -m robot.main
@@ -109,8 +109,8 @@ readings arrive over NATS and the connection notice over WebSocket.
 The Cloud Service sets up each session over WebSockets. After that, the Robot,
 User and Player communicate through their own
 [NATS](https://docs.nats.io/concepts/what-is-nats) servers. NATS servers link
-directly to each other, so the mesh needs no message-forwarding code. The Player
-runs inside the Cloud Service process.
+directly to each other, so the mesh needs no message-forwarding code. Each
+session has its own Player, which runs inside the Cloud Service process.
 
 ```mermaid
 flowchart TB
@@ -173,6 +173,7 @@ sequenceDiagram
 | Failure                        | Result                                          |
 | ------------------------------ | ----------------------------------------------- |
 | Robot not found                | The User sees an error and can try again        |
+| Robot already in a session     | The User is told that it's busy                 |
 | Duplicate robot ID             | The second Robot is refused and exits           |
 | Player fails to start          | The session ends and the User sees the reason   |
 | Connection or NATS server lost | The session ends and the Robot stops its motors |
@@ -214,8 +215,8 @@ It measures the time from publishing a `stop` command to receiving the Robot's
 
 | Commands |  Median |     p95 |     Max |
 | -------: | ------: | ------: | ------: |
-|      100 | 0.32 ms | 0.46 ms | 0.70 ms |
-|    1,000 | 0.30 ms | 0.40 ms | 0.64 ms |
+|      100 | 0.36 ms | 0.42 ms | 0.44 ms |
+|    1,000 | 0.30 ms | 0.37 ms | 0.56 ms |
 
 ## Design decisions and assumptions
 
@@ -229,7 +230,8 @@ Each one is marked with `Assumption:` in the code it affects.
   dangerous.
 - If any part of a session fails, the whole session ends and the Robot stops its
   motors.
-- Only one session runs at a time, because the NATS ports are fixed.
+- Several sessions can run at once, but each Robot takes one User at a time, so
+  two people can't give it conflicting commands.
 
 Traffic has no authentication or encryption. Everything listens on `127.0.0.1`
 by default, and other bind addresses are only safe on a trusted network.
@@ -249,7 +251,8 @@ by default, and other bind addresses are only safe on a trusted network.
 
 ## Ports
 
-These are fixed in `common/mesh.py`.
+These are the first session's ports, set in `common/mesh.py`. Each session
+running alongside it uses the next free set, 10 higher.
 
 | NATS port                               | Player | Robot | User  |
 | --------------------------------------- | ------ | ----- | ----- |

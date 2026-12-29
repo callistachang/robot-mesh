@@ -34,16 +34,16 @@ def test_every_subscriber_gets_every_message_in_order(nats_ports: None) -> None:
             await robot.publish("sensor", reading)
 
     async def scenario() -> None:
-        address = mesh.player_address()
+        address = mesh.player_address(0)
         async with (
-            open_channel("player", "s1", "r1", record_as("player")),
-            open_channel("robot", "s1", "r1", record_as("robot"), address) as robot,
+            open_channel("player", "s1", "r1", 0, record_as("player")),
+            open_channel("robot", "s1", "r1", 0, record_as("robot"), address) as robot,
         ):
             # Robot is ready before User has even started. If it didn't wait for User,
             # User would miss the first readings.
             publishing = asyncio.create_task(publish_readings(robot))
             async with open_channel(
-                "user", "s1", "r1", record_as("user"), address
+                "user", "s1", "r1", 0, record_as("user"), address
             ) as user:
                 await publishing
                 await user.wait_for_peers()

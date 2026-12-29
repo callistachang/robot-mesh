@@ -124,17 +124,19 @@ async def wait_until_stopped(jetbot: FakeJetBot, seconds: float = 5) -> None:
 
 def nats_ports_in_use() -> list[int]:
     in_use = []
-    for ports in mesh.PORTS.values():
-        for port in (ports.client, ports.route, ports.monitor):
-            with socket.socket() as s:
-                if s.connect_ex((mesh.HOST, port)) == 0:
-                    in_use.append(port)
+    for slot in range(2):  # no test runs more sessions at once
+        for role in mesh.BASE_PORTS:
+            ports = mesh.ports_for(role, slot)
+            for port in (ports.client, ports.route, ports.monitor):
+                with socket.socket() as s:
+                    if s.connect_ex((mesh.HOST, port)) == 0:
+                        in_use.append(port)
     return in_use
 
 
-def signal_server(role: str, number: int) -> None:
+def signal_server(role: str, number: int, robot_id: str = "r1") -> None:
     """Signal the role's newest server, found by the PID that starts its log lines."""
-    lines = (mesh.LOG_DIR / f"{role}.log").read_text().splitlines()
+    lines = mesh.log_path(role, robot_id).read_text().splitlines()
     os.kill(int(lines[-1].split("]")[0].lstrip("[")), number)
 
 
