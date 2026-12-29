@@ -34,7 +34,10 @@ class Member:
         await asyncio.Event().wait()  # nothing to do but stay
 
     def finish(self) -> None:
-        """Runs when the session ends. No message reaches `receive` after this."""
+        """Runs when the session ends. No message reaches `receive` after this.
+
+        If it fails, the cloud is told, and our server is stopped all the same.
+        """
 
     async def start(self, message: dict[str, Any]) -> None:
         await self.leave()
@@ -55,37 +58,58 @@ class Member:
     async def leave(self) -> None:
         """Stop our server and wait until it is gone. Safe to call at any time."""
         if self.task:
+            if self.channel:
+                self.channel.open = False  # at once, the task takes a moment to end
             self.task.cancel()
             await asyncio.wait({self.task})
             self.task = None
 
     async def _take_part(self, session: str, robot_id: str, seed: str) -> None:
-        log = logging.getLogger(self.role)
+        """Run our side of the session, clean up, and report anything that failed."""
+        failures: asyncio.Queue[Exception] = asyncio.Queue()
         try:
             async with open_channel(
-                self.role, session, robot_id, self.receive, seed
+                self.role, session, robot_id, self.receive, failures.put_nowait, seed
             ) as channel:
+                problems: list[Exception] = []  # in the order they happened
                 try:
-                    await channel.wait_for_peers()
-                    log.info("linked to both peers")
-                    self.channel = channel
-                    await self.ws.send(encode("ready", session=session))
-                    await self.active.wait()
-                    await channel.announce("joined")
-                    async with asyncio.TaskGroup() as group:  # one fails, both stop
-                        group.create_task(channel.watch())
-                        group.create_task(self.work(channel))
-                finally:
-                    # Before the server shuts down, because that can take a while.
+                    async with asyncio.TaskGroup() as group:  # one fails, all stop
+                        group.create_task(_raise_first(failures))
+                        await self._join(channel, group)
+                except* ConnectionClosed:
+                    pass  # the cloud is gone, and whoever reads from it will notice too
+                except* Exception as failed:
+                    problems.extend(failed.exceptions)
+                finally:  # also when we were told to stop, and only `finish` fails
                     channel.open = False
                     self.channel = None
-                    self.finish()
-        except ConnectionClosed:
-            pass  # the cloud is gone, and whoever reads from it will notice too
-        except Exception as error:
-            if isinstance(error, ExceptionGroup):  # how TaskGroup reports a failure
-                error = error.exceptions[0]
-            log.warning("session failed, %r", error)
-            with suppress(ConnectionClosed):
-                reason = str(error)
-                await self.ws.send(encode("failed", session=session, reason=reason))
+                    try:
+                        self.finish()
+                    except Exception as error:  # the server still has to stop
+                        problems.append(error)
+                    # Before the server stops too. A frozen one takes a while, and
+                    # Robot drives on until the cloud knows that User has failed.
+                    if problems:
+                        await self._report(session, problems)
+        except Exception as error:  # our server did not start, or not stop
+            await self._report(session, [error])
+
+    async def _report(self, session: str, problems: list[Exception]) -> None:
+        reason = "; ".join(str(problem) or repr(problem) for problem in problems)
+        logging.getLogger(self.role).warning("session failed, %s", reason)
+        with suppress(ConnectionClosed):
+            await self.ws.send(encode("failed", session=session, reason=reason))
+
+    async def _join(self, channel: Channel, group: asyncio.TaskGroup) -> None:
+        await channel.wait_for_peers()
+        logging.getLogger(self.role).info("linked to both peers")
+        self.channel = channel
+        await self.ws.send(encode("ready", session=channel.session))
+        await self.active.wait()
+        await channel.announce("joined")
+        group.create_task(channel.watch())
+        await self.work(channel)
+
+
+async def _raise_first(failures: asyncio.Queue[Exception]) -> None:
+    raise await failures.get()

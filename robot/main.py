@@ -6,8 +6,9 @@ import os
 import signal
 import sys
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+import nats.errors
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidURI, WebSocketException
 
@@ -30,40 +31,71 @@ class RegistrationError(RuntimeError):
     """The cloud refused to register this robot."""
 
 
+class MotorFault(RuntimeError):
+    """The motors did not take an order to stop, so they may still be running."""
+
+
 @dataclass
 class RobotMember(Member):
     """Drives the JetBot and reports its sensor during a session."""
 
     jetbot: FakeJetBot
+    may_move: bool = field(default=False, init=False)  # only while `work` runs
 
     async def receive(self, channel: Channel, topic: str, data: bytes) -> None:
         if topic != "command":
             return
-        match decide(data):
+        match decide(data, self.may_move):
             case Reject(details):
                 await channel.announce("rejected", **details)
             case Execute(command, details):
                 try:
-                    if command == "forward":
-                        self.jetbot.forward()
-                    else:
-                        self.jetbot.stop()
-                except Exception as error:
-                    log.exception("%s failed, stopping the motors", command)
-                    self.jetbot.stop()
+                    self._drive(command)
+                except MotorFault as fault:
+                    with suppress(nats.errors.Error):  # must not replace the fault
+                        await channel.announce("failed", **details, reason=str(fault))
+                    raise  # ends the session
+                except Exception as error:  # but the motors did stop
                     await channel.announce("failed", **details, reason=str(error))
-                    return
-                log.info("motors at %.1f", self.jetbot.left_motor.value)
-                await channel.announce("executed", **details)
+                else:
+                    log.info("motors at %.1f", self.jetbot.left_motor.value)
+                    await channel.announce("executed", **details)
 
     async def work(self, channel: Channel) -> None:
-        while True:
-            await channel.publish("sensor", {"state": self.jetbot.read_sensor()})
-            await asyncio.sleep(SENSOR_INTERVAL)
+        await channel.catch_up()  # refuse what was sent before the session was active
+        self._stop_motors()  # don't start with motors that won't stop
+        self.may_move = True
+        try:
+            await self.ws.send(encode("accepting", session=channel.session))
+            while True:
+                await channel.publish("sensor", {"state": self.jetbot.read_sensor()})
+                await asyncio.sleep(SENSOR_INTERVAL)
+        finally:
+            self.may_move = False
 
     def finish(self) -> None:
-        self.jetbot.stop()  # nobody is left to stop it
+        self._stop_motors()  # nobody is left to stop them
         log.info("session over, motors stopped")
+
+    def _drive(self, command: str) -> None:
+        if command == "stop":
+            self._stop_motors()
+            return
+        try:
+            self.jetbot.forward()
+        except Exception as error:  # perhaps after starting one of the two motors
+            log.exception("forward failed, stopping the motors")
+            try:
+                self._stop_motors()
+            except MotorFault as fault:
+                raise MotorFault(f"{error}; {fault}") from error
+            raise
+
+    def _stop_motors(self) -> None:
+        try:
+            self.jetbot.stop()
+        except Exception as error:
+            raise MotorFault(f"motors may still be running, {error}") from error
 
 
 async def run(robot_id: str, cloud_url: str, jetbot: FakeJetBot) -> None:

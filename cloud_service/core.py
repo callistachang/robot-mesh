@@ -26,7 +26,9 @@ def why_not_connect(
 
 
 def robot_statuses(robots: Collection[str], busy_robot: str | None) -> dict[str, str]:
+    """What to tell a user. There is one session at a time, so it occupies them all."""
+    others = "unavailable" if busy_robot else "available"
     return {
-        robot_id: "busy" if robot_id == busy_robot else "available"
+        robot_id: "busy" if robot_id == busy_robot else others
         for robot_id in sorted(robots)
     }

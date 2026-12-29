@@ -156,7 +156,16 @@ def test_player_classifies_numbers_and_skips_the_rest(
 def test_robot_obeys_only_commands_it_knows(
     data: bytes, decision: Execute | Reject
 ) -> None:
-    assert decide_command(data) == decision
+    assert decide_command(data, may_move=True) == decision
+
+
+def test_only_stop_is_obeyed_while_the_robot_may_not_move() -> None:
+    stop = Execute("stop", {"command": "stop"})
+    assert decide_command(b'{"command": "stop"}', may_move=False) == stop
+    reason = "the session is not active"
+    refusal = Reject({"command": "forward", "id": "42", "reason": reason})
+    forward = b'{"command": "forward", "id": "42"}'
+    assert decide_command(forward, may_move=False) == refusal
 
 
 # What the cloud allows
@@ -194,13 +203,17 @@ def test_only_a_known_robot_can_be_selected_and_only_when_idle(
     assert why_not_connect(robot_id, {"r1", "r2"}, busy_robot) == problem
 
 
-def test_list_shows_every_robot_in_order_and_which_is_busy() -> None:
-    statuses = robot_statuses({"r3", "r1", "r2"}, busy_robot="r2")
-    assert list(statuses.items()) == [
-        ("r1", "available"),
-        ("r2", "busy"),
-        ("r3", "available"),
-    ]
+@pytest.mark.parametrize("busy_robot", [None, "r2"])
+def test_list_calls_a_robot_available_exactly_when_it_can_be_selected(
+    busy_robot: str | None,
+) -> None:
+    robots = {"r3", "r1", "r2"}
+    statuses = robot_statuses(robots, busy_robot)
+    assert list(statuses) == ["r1", "r2", "r3"]
+    for robot_id, status in statuses.items():
+        selectable = why_not_connect(robot_id, robots, busy_robot) is None
+        assert (status == "available") is selectable
+        assert (status == "busy") is (robot_id == busy_robot)
 
 
 def test_reports_from_another_session_are_ignored() -> None:
@@ -218,6 +231,23 @@ def test_the_first_reason_to_end_a_session_wins() -> None:
     session.record("robot", {"type": "failed", "session": session.id, "reason": "no port"})
     session.lost("user")
     assert session.end_reason == "robot failed, no port"
+
+
+def test_a_robot_that_may_still_be_moving_is_mentioned_even_when_already_ending() -> None:
+    session = Session("r1", members={})
+    session.end("user disconnected")
+    report = {"type": "failed", "session": session.id, "reason": "motor bus down"}
+    session.record("robot", report)
+    session.lost("robot")  # without ever confirming that it stopped
+    assert session.end_reason == (
+        "user disconnected; robot failed, motor bus down; robot connection lost"
+    )
+
+    session = Session("r1", members={})
+    session.end("user disconnected")
+    session.record("robot", {"type": "stopped", "session": session.id})
+    session.lost("robot")
+    assert session.end_reason == "user disconnected"
 
 
 def test_simulated_readings_repeat_in_order() -> None:

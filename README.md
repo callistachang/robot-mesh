@@ -37,15 +37,16 @@ uv run python -m user.main            # terminal 3
 ```
 
 In terminal 3, type `list`, `connect r1`, `forward`, `stop`, `disconnect` and `quit`.
-You should see this, with new readings every second.
+You should see this, with new readings every second. Each program also announces that it
+`joined`, which is left out here.
 
 ```text
 > list
 r1 available
 > connect r1
 [user] linked to both peers
-Connected to r1. All three servers are linked.
 [user] robot/r1/sensor {"state": 25.5}
+Connected to r1. All three servers are linked.
 [user] robot/r1/processed {"state": 25.5, "status": "normal"}
 > forward
 [user] robot/r1/status {"source": "robot", "event": "executed", "command": "forward"}
@@ -123,6 +124,8 @@ sequenceDiagram
     R->>C: ready
     U->>C: ready
     C->>R: active
+    Note over R: refuse earlier commands,<br/>check that the motors stop
+    R->>C: accepting
     C->>U: active
     Note over R,U: Readings and commands flow over NATS.
     U->>C: disconnect
@@ -137,12 +140,27 @@ sequenceDiagram
 so each side waits until its own server knows what the other two subscribe to. That is
 why the first reading isn't lost.
 
+### When the robot may move
+
+Robot's subscriptions work before the session is active, so it decides for itself when a
+`forward` counts.
+
+- **Not before the session is active.** An earlier `forward` is answered with `rejected`,
+  even if it was still waiting in Robot's queue at that moment. It is never saved for later.
+- **Not once the session is ending.** From the moment Robot is told to stop, loses the
+  cloud or notices a failure, it ignores commands and stops the motors itself.
+- **The user is told last.** Commands and control messages take different paths, so the
+  cloud waits for Robot's `accepting` before it says "Connected". A command sent right
+  after that is accepted.
+- **`stop` is also obeyed before the session is active.**
+
 ### How a command reaches the motors
 
 1. `user/main.py` reads `forward` and publishes it to the user's own NATS server.
 2. That server passes it straight to the robot's server, and to Player's.
 3. `robot/core.py` checks the command, and `robot/main.py` calls the simulator.
-4. The robot publishes `executed` on the status topic, and all three see it.
+4. The robot publishes `executed` on the status topic, and all three see it. This means
+   that the call to the motors returned without an error.
 
 ### Where things are
 
@@ -170,7 +188,7 @@ Every topic starts with `robot/{robot_id}/`. Each program prints what it receive
 | `status` | any | all, sender included | `{"source": "robot", "event": "executed", "command": "stop"}` |
 
 A command may carry an `id`, which the robot repeats in its status. It answers an
-unknown command with `rejected`, and a motor failure with `failed`.
+unknown or untimely command with `rejected`, and a motor failure with `failed`.
 
 ### Why it is built this way
 
@@ -180,14 +198,15 @@ unknown command with `rejected`, and a motor failure with `failed`.
   process, so the cloud asks and each program stops its own.
 - **Player is part of the cloud program.** The brief allows a component or a process,
   and classifying a number needs no process of its own. Its NATS server is separate.
-- **No lost message is sent again.** Replaying an old `forward` could be dangerous. The
-  robot confirms every command, so the operator can see when one is missing.
+- **No lost message is sent again.** NATS delivers each message at most once, and
+  replaying an old `forward` could be dangerous. The robot answers the commands it
+  handles, so no answer means that a command may not have been carried out.
 
 ### When something breaks
 
-Any failure ends the whole session, so a partial triangle never looks healthy. The
-motors stop, the servers are cleaned up, the user is told why, and `connect` works
-again.
+A lost server or program, or an error while handling a message, ends the whole session,
+so a partial triangle never looks healthy. Robot orders its motors to stop, each program
+stops its own server, the user is told why, and `connect` works again.
 
 | What happens | How it is noticed |
 | --- | --- |
@@ -195,10 +214,21 @@ again.
 | A server dies | Its parent checks every second |
 | A server freezes or loses a peer | Two failed checks in a row, about 2 to 4 seconds |
 | A link between two servers goes silent, as when a cable is pulled | The servers ping each other every second, so within about 5 seconds |
-| The robot's sensor fails | Its error ends the session |
+| The robot's sensor fails, or a message can't be handled | The error ends the session |
 | The robot freezes or drops off the network | No heartbeat for 6 seconds |
 | The user freezes or drops off the network | Unanswered pings, within about 6 seconds |
 | The cloud goes away | The connection closes, and the robot keeps trying to reconnect |
+
+Motors are the exception, because what matters is whether they stopped.
+
+| What fails | What happens |
+| --- | --- |
+| `forward`, but the motors then stop | The user sees `failed`, and the session goes on |
+| `stop`, or stopping after a failed `forward` | The user sees `failed`, Robot ignores further commands, and the session ends |
+| Stopping at the end of a session | The servers are still cleaned up, and the reason the user sees adds `motors may still be running` |
+
+Robot tries to stop the motors at the start of every session, and won't begin one if
+that fails. The first failure is always named first, and later ones are added to it.
 
 `kill`, `docker stop` and closing the terminal clean up just like Ctrl+C.
 
@@ -217,6 +247,8 @@ uv run ty check
 servers, sockets and programs. They cover two robots racing for one ID, two users racing
 for one robot, 200 numbered readings reaching both receivers in order, servers killed
 and frozen in the middle of a session, a cloud restart, and motors stopping in each case.
+They also cover commands sent too early or too late, motors that fail or refuse to stop,
+and reports from a connection that isn't part of the session.
 
 In Docker, run `docker compose run --build --rm user python -m pytest`.
 
@@ -234,8 +266,8 @@ uv run python -m benchmarks.latency
 | Confirmed | 100 | 1000 |
 | Timeouts | 0 | 0 |
 | p50, the typical command | 0.33 ms | 0.30 ms |
-| p95, 95% were at least this fast | 0.47 ms | 0.35 ms |
-| Slowest | 0.49 ms | 0.42 ms |
+| p95, 95% were at least this fast | 0.44 ms | 0.36 ms |
+| Slowest | 0.47 ms | 0.51 ms |
 
 Measured on an Apple M2 with macOS 26.6, Python 3.12.8 and nats-server 2.15.4, with all
 three programs on that computer. In eight runs of 100, p50 was between 0.32 and 0.38 ms.
@@ -261,7 +293,7 @@ The brief leaves these open.
 - **The three servers link directly to each other.** That is how we read "all three
   pub/sub servers connect to form a triangular network mesh".
 - **"Every message" means every message while connected.** Each subscriber gets its own
-  copy. Nothing is stored for one that is away.
+  copy. Nothing is stored for one that is away, or sent again to one that missed it.
 - **`state` is a temperature in Celsius,** and 30 or more is `high`. The simulator
   repeats eight fixed values from 25.5 to 31.5.
 - **The five README points** that the brief mentions are not listed in it. We chose the
@@ -270,15 +302,19 @@ The brief leaves these open.
 ### Limitations
 
 - **One session at a time,** across all robots. Any number can register, and a second
-  user is told to try later. For more, the cloud would hand out ports for each session
+  user is told to try later. Meanwhile `list` shows the robot in use as `busy` and the
+  others as `unavailable`. For more, the cloud would hand out ports for each session
   and keep sessions by robot ID.
 - **No passwords or encryption.** Everything listens only on this computer by default.
   Before using a real network, add TLS and credentials to both the WebSocket and NATS.
 - **Not tested on several physical computers,** only on one and in separate containers.
 - **`kill -9` leaves that program's NATS server running.** The next `connect` then says a
   port may be in use. Find it with `pgrep -fl 'nats-server --name='` and stop it by PID.
-- **A frozen robot program can't stop its own motors.** A real robot needs a watchdog in
-  the motor controller.
+- **Software can't guarantee that the motors stop.** Robot knows that its `stop` call
+  returned, not that the wheels stand still. It can't do anything if the motor controller
+  is broken or the program itself is frozen or killed with `kill -9`. "Robot connection
+  lost" says nothing about the motors either. A real robot needs a watchdog in the motor
+  controller and a physical emergency stop.
 
 ## Settings
 

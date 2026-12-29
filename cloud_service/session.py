@@ -31,6 +31,7 @@ class Session:
     members: dict[str, ServerConnection]  # by role, "robot" and "user"
     id: str = field(default_factory=lambda: secrets.token_hex(4))
     ready: dict[str, asyncio.Event] = field(default_factory=one_event_each)
+    accepting: asyncio.Event = field(default_factory=asyncio.Event)  # Robot, commands
     stopped: dict[str, asyncio.Event] = field(default_factory=one_event_each)
     ended: asyncio.Event = field(default_factory=asyncio.Event)
     end_reason: str = ""
@@ -41,6 +42,13 @@ class Session:
             self.end_reason = reason
             self.ended.set()
 
+    def end_or_add(self, problem: str) -> None:
+        """End the session over this, or mention it too if that is already happening."""
+        if self.ended.is_set():
+            self.end_reason += f"; {problem}"
+        else:
+            self.end(problem)
+
     def record(self, role: str, message: dict[str, Any]) -> None:
         """Note what a member reports, unless it is left over from another session."""
         if message.get("session") != self.id:
@@ -48,21 +56,27 @@ class Session:
         match message["type"]:
             case "ready":
                 self.ready[role].set()
+            case "accepting":
+                self.accepting.set()
             case "stopped":
                 self.stopped[role].set()
             case "failed":
-                self.end(f"{role} failed, {message.get('reason', 'no reason given')}")
+                reason = message.get("reason", "no reason given")
+                self.end_or_add(f"{role} failed, {reason}")
 
     def lost(self, role: str) -> None:
         """This member can no longer answer, so don't wait for it."""
+        if role == "robot" and not self.stopped[role].is_set():
+            self.end_or_add("robot connection lost")  # its motors may be running
+        else:
+            self.end(f"{role} connection lost")
         self.stopped[role].set()
-        self.end(f"{role} connection lost")
 
     async def run(self) -> str:
         """Run the session until something ends it, and say what did."""
         try:
             async with open_channel(
-                "player", self.id, self.robot_id, player.receive
+                "player", self.id, self.robot_id, player.receive, self._player_failed
             ) as channel:
                 # Player is listening now, so the others have something to dial.
                 going_live = asyncio.create_task(self._go_live(channel))
@@ -72,46 +86,57 @@ class Session:
                     going_live.cancel()
                     await self._stop_members()
         except FAILURES as error:
-            self.end(f"player failed, {error}")
+            self._player_failed(error)
         return self.end_reason
+
+    def _player_failed(self, error: Exception) -> None:
+        self.end(f"player failed, {error}")
 
     async def _go_live(self, channel: Channel) -> None:
         """Start the others, let everyone publish once linked, then keep watch."""
         try:
-            await self._tell(
-                "start",
-                session=self.id,
-                robot_id=self.robot_id,
-                seed=mesh.player_route(),
-            )
+            for role in self.members:
+                await self._tell(
+                    role,
+                    "start",
+                    session=self.id,
+                    robot_id=self.robot_id,
+                    seed=mesh.player_route(),
+                )
             async with asyncio.timeout(READY_TIMEOUT):
                 await channel.wait_for_peers()
                 await self.ready["robot"].wait()
                 await self.ready["user"].wait()
+                # Robot first. Once User is told, a command may follow at once, and
+                # it comes over NATS, where it could overtake what we tell Robot.
+                await self._tell("robot", "active", robot_id=self.robot_id)
+                await self.accepting.wait()
             log.info("session %s active, all three servers are linked", self.id)
-            await self._tell("active", robot_id=self.robot_id)
+            await self._tell("user", "active", robot_id=self.robot_id)
             await channel.announce("joined")
             await channel.watch()
         except TimeoutError:
             late = [role for role, ready in self.ready.items() if not ready.is_set()]
-            self.end(f"timed out waiting for {' and '.join(late)}")
+            # If both were ready, it was Robot that did not go on to accept commands.
+            self.end(f"timed out waiting for {' and '.join(late or ['robot'])}")
         except FAILURES as error:
-            self.end(f"player failed, {error}")
+            self._player_failed(error)
         except Exception:
             log.exception("session %s crashed", self.id)
             self.end("internal error in the cloud")
 
     async def _stop_members(self) -> None:
         """Have the others stop their servers. Only they can signal them."""
-        await self._tell("stop", session=self.id)
+        for role in self.members:
+            await self._tell(role, "stop", session=self.id)
         try:
             async with asyncio.timeout(STOP_TIMEOUT):
                 await self.stopped["robot"].wait()
                 await self.stopped["user"].wait()
         except TimeoutError:
-            log.warning("session %s ended without every member confirming", self.id)
+            silent = [role for role, done in self.stopped.items() if not done.is_set()]
+            self.end_or_add(f"{' and '.join(silent)} never confirmed stopping")
 
-    async def _tell(self, kind: str, **fields: str) -> None:
-        for ws in self.members.values():
-            with suppress(ConnectionClosed):  # its handler reports the loss
-                await ws.send(encode(kind, **fields))
+    async def _tell(self, role: str, kind: str, **fields: str) -> None:
+        with suppress(ConnectionClosed):  # its handler reports the loss
+            await self.members[role].send(encode(kind, **fields))

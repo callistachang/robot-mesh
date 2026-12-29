@@ -16,8 +16,11 @@ class Reject:
     details: dict[str, Any]
 
 
-def decide(data: bytes) -> Execute | Reject:
-    """Accept `forward` or `stop`, with an optional `id` that is echoed back."""
+def decide(data: bytes, may_move: bool) -> Execute | Reject:
+    """Accept `forward` or `stop`, with an optional `id` that is echoed back.
+
+    Stopping is always safe, so only `forward` depends on `may_move`.
+    """
     try:
         message = json.loads(data)
     except ValueError:
@@ -28,6 +31,8 @@ def decide(data: bytes) -> Execute | Reject:
     if "id" in message:
         details["id"] = message["id"]
     match message.get("command"):
+        case "forward" if not may_move:
+            return Reject({**details, "reason": "the session is not active"})
         case "forward" | "stop" as command:
             return Execute(command, details)
     return Reject({**details, "reason": "unsupported command"})

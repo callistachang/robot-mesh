@@ -23,6 +23,10 @@ from common import mesh
 from common.channel import Channel, open_channel
 
 
+def ignore_failure(error: Exception) -> None:
+    """The log has the error, and whatever the test waits for won't arrive."""
+
+
 async def assert_accepts_clients(role: str) -> None:
     port = mesh.PORTS[role].client
     client = await nats.connect(f"nats://{mesh.HOST}:{port}", allow_reconnect=False)
@@ -165,11 +169,11 @@ def test_every_subscriber_gets_every_message_from_the_very_first(nats_ports: Non
             await player.receive(channel, topic, data)
             await cloud_service.player.receive(channel, topic, data)
 
-        async with open_channel("player", "s1", "r1", play) as from_player:
+        async with open_channel("player", "s1", "r1", play, ignore_failure) as from_player:
             seed = mesh.player_route()
             async with (
-                open_channel("robot", "s1", "r1", robot.receive, seed) as from_robot,
-                open_channel("user", "s1", "r1", user.receive, seed) as from_user,
+                open_channel("robot", "s1", "r1", robot.receive, ignore_failure, seed) as from_robot,
+                open_channel("user", "s1", "r1", user.receive, ignore_failure, seed) as from_user,
             ):
                 channels = from_player, from_robot, from_user
                 await asyncio.gather(*(c.wait_for_peers() for c in channels))
@@ -210,7 +214,7 @@ def test_every_subscriber_gets_every_message_from_the_very_first(nats_ports: Non
 def test_a_closed_channel_ignores_messages(nats_ports: None) -> None:
     async def scenario() -> None:
         recorder = Recorder()
-        async with open_channel("robot", "s1", "r1", recorder.receive) as channel:
+        async with open_channel("robot", "s1", "r1", recorder.receive, ignore_failure) as channel:
             await channel.publish("command", {"command": "stop"})
             await eventually(lambda: len(recorder.received["command"]) == 1)
             channel.open = False
@@ -228,10 +232,10 @@ def test_a_server_that_nobody_listens_on_does_not_count(
 
     async def scenario() -> None:
         ignore = Recorder().receive
-        async with open_channel("player", "s1", "r1", ignore):
+        async with open_channel("player", "s1", "r1", ignore, ignore_failure):
             seed = mesh.player_route()
             async with (
-                open_channel("robot", "s1", "r1", ignore, seed) as robot,
+                open_channel("robot", "s1", "r1", ignore, ignore_failure, seed) as robot,
                 mesh.nats_server("user", "s1", seed),  # linked, but not subscribed
             ):
                 with pytest.raises(mesh.ServerError) as failure:

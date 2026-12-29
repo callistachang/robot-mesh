@@ -54,19 +54,25 @@ class Cloud:
                     case "disconnect":
                         await self._disconnect(ws)
                     case "ready" | "failed" | "stopped":
-                        if self.session:
-                            self.session.record("user", message)
+                        if session := self._session_of("user", ws):
+                            session.record("user", message)
                     case kind:
                         error = f"unknown message type {kind!r}"
                         await ws.send(encode("error", message=error))
         except ConnectionClosedError:
             pass  # the client vanished, the cleanup below is the same
         finally:
-            if self.session and self.session.members["user"] is ws:
-                self.session.lost("user")
+            if session := self._session_of("user", ws):
+                session.lost("user")
 
     def _busy_robot(self) -> str | None:
         return self.session.robot_id if self.session else None
+
+    def _session_of(self, role: str, ws: ServerConnection) -> Session | None:
+        """The session, if this very connection has this role in it."""
+        if self.session and self.session.members[role] is ws:
+            return self.session
+        return None
 
     async def _connect(self, user: ServerConnection, robot_id: Any) -> None:
         problem = why_not_connect(robot_id, self.robots, self._busy_robot())
@@ -81,8 +87,8 @@ class Cloud:
         self.session_task = asyncio.create_task(self._run_session(self.session))
 
     async def _disconnect(self, user: ServerConnection) -> None:
-        if self.session and self.session.members["user"] is user:
-            self.session.end("user disconnected")
+        if session := self._session_of("user", user):
+            session.end("user disconnected")
         else:
             await user.send(encode("error", message="you are not connected"))
 
@@ -95,6 +101,7 @@ class Cloud:
             raise
         except Exception:
             log.exception("session %s crashed", session.id)
+            reason = session.end_reason or reason  # a failed cleanup hides nothing
         finally:
             self.session = None  # before telling the user, who may retry at once
             log.info("session %s over, %s", session.id, reason)
@@ -122,8 +129,8 @@ class Cloud:
         finally:
             del self.robots[robot_id]
             log.info("%s removed, %s", robot_id, reason)
-            if self.session and self.session.members["robot"] is ws:
-                self.session.lost("robot")
+            if session := self._session_of("robot", ws):
+                session.lost("robot")
         await ws.close(reason=reason)  # last, a frozen robot is slow to close
 
     async def _read_until_silent(self, ws: ServerConnection) -> None:
@@ -138,8 +145,8 @@ class Cloud:
                     continue
                 if message["type"] == "heartbeat":
                     deadline.reschedule(clock() + HEARTBEAT_TIMEOUT)
-                elif self.session:
-                    self.session.record("robot", message)
+                elif session := self._session_of("robot", ws):
+                    session.record("robot", message)
 
 
 async def run() -> None:
