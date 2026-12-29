@@ -1,7 +1,7 @@
 [project]
 name = "robot-mesh"
 version = "0.1.0"
-description = "Real-time data channel between a robot, a cloud service and a user."
+description = "A peer-to-peer mesh between a simulated robot, its operator and the cloud."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["nats-py>=2.17.0", "websockets>=17.4"]
