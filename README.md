@@ -16,21 +16,12 @@ flowchart TD
     R <--> U
 ```
 
-The User publishes commands to `robot/{robot_id}/command`, and both the Robot and
-the Player subscribe to it. The Robot executes each command through a
-JetBot-style Python API and publishes the result to `robot/{robot_id}/status`.
-The Player only logs the command.
-
 ## Running locally
 
-### Prerequisites
-
-- macOS or Linux. On Windows, use Docker or WSL 2.
-- [uv](https://docs.astral.sh/uv/)
-- [nats-server](https://github.com/nats-io/nats-server/releases) on `PATH`
-  (macOS: `brew install nats-server`)
-
-### Installation
+You need macOS or Linux (on Windows, use Docker or WSL 2),
+[uv](https://docs.astral.sh/uv/), and
+[nats-server](https://github.com/nats-io/nats-server/releases) on your `PATH`
+(macOS: `brew install nats-server`).
 
 ```sh
 uv sync
@@ -40,9 +31,7 @@ uv run nats-server -v
 With pip, run `pip install -r requirements.txt` in a Python 3.12 virtual
 environment and omit `uv run` from the commands below.
 
-### Usage
-
-Run each program in a separate terminal, in this order.
+Then run each program in a separate terminal, in this order:
 
 ```sh
 # Terminal 1: Cloud Service
@@ -55,15 +44,12 @@ uv run python -m robot.main
 uv run python -m user.main
 ```
 
-To add a second Robot, which another User can drive at the same time:
-
-```sh
-ROBOT_ID=r2 uv run python -m robot.main
-```
-
-Press Ctrl+C to stop a program.
+Press Ctrl+C to stop a program. To add a second Robot, which another User can
+drive at the same time, run `ROBOT_ID=r2 uv run python -m robot.main`.
 
 ### Docker
+
+Each program runs in its own container, and no ports are published to the host.
 
 ```sh
 # Terminal 1: Cloud Service and Robot
@@ -76,23 +62,25 @@ docker compose run --build --rm user
 docker compose down
 ```
 
-Each program runs in its own container. No ports are published to the host.
+## Example session
 
-## Example User CLI session
+One session, seen from all three terminals. The User connects to `r1`, drives it,
+stops it and disconnects. `joined` status messages and most readings are omitted.
 
-The User connects to robot `r1`, drives it, stops it and disconnects. Lines
-starting with `>` are typed commands. `joined` status messages and repeated
-readings are omitted.
+**Terminal 3: User.** Lines starting with `>` are typed commands.
 
 ```text
 > list
 r1 available
 > connect r1
+[user] linked to both peers
 Connected to r1. All three servers are linked.
 [user] robot/r1/sensor {"state": 25.5}
 [user] robot/r1/processed {"state": 25.5, "status": "normal"}
 > forward
 [user] robot/r1/status {"source": "robot", "event": "executed", "command": "forward"}
+[user] robot/r1/sensor {"state": 31.5}
+[user] robot/r1/processed {"state": 31.5, "status": "high"}
 > stop
 [user] robot/r1/status {"source": "robot", "event": "executed", "command": "stop"}
 > disconnect
@@ -100,11 +88,38 @@ Session over, user disconnected.
 > quit
 ```
 
-The Robot and the Cloud Service also log every message they receive in their own
-terminals. The first reading can appear before the `Connected` line, because
-readings arrive over NATS and the connection notice over WebSocket.
+**Terminal 2: Robot.** It receives each command, sets its motors and reports back.
 
-## Architecture
+```text
+[robot] r1 registered with ws://127.0.0.1:8000
+[robot] linked to both peers
+[robot] robot/r1/command {"command": "forward"}
+[robot] motors at 1.0
+[robot] robot/r1/status {"source": "robot", "event": "executed", "command": "forward"}
+[robot] robot/r1/command {"command": "stop"}
+[robot] motors at 0.0
+[robot] robot/r1/status {"source": "robot", "event": "executed", "command": "stop"}
+[robot] session over, motors stopped
+```
+
+**Terminal 1: Cloud Service.** `[cloud]` lines manage the session, and `[player]`
+lines are the messages the Player receives.
+
+```text
+[cloud] listening on ws://127.0.0.1:8000
+[cloud] r1 registered
+[cloud] session 09d5caf8 starting with r1
+[cloud] session 09d5caf8 active, all three servers are linked
+[player] robot/r1/sensor {"state": 25.5}
+[player] robot/r1/command {"command": "forward"}
+[player] robot/r1/status {"source": "robot", "event": "executed", "command": "forward"}
+[player] robot/r1/sensor {"state": 31.5}
+[player] robot/r1/command {"command": "stop"}
+[player] robot/r1/status {"source": "robot", "event": "executed", "command": "stop"}
+[cloud] session 09d5caf8 over, user disconnected
+```
+
+## How it works
 
 The Cloud Service sets up each session over WebSockets. After that, the Robot,
 User and Player communicate through their own
@@ -131,7 +146,7 @@ flowchart TB
     NR <==> NU
 ```
 
-### Session lifecycle
+A session goes through these steps:
 
 1. The Robot registers when it starts, then sends a heartbeat every 2 seconds.
 2. The User runs `list` to see the robots and `connect r1` to select one.
@@ -143,30 +158,20 @@ flowchart TB
 5. `disconnect` ends the session. The Robot and User shut down their NATS
    servers, then the Cloud Service stops the Player and its server.
 
-```mermaid
-sequenceDiagram
-    participant R as Robot
-    participant C as Cloud Service (Player)
-    participant U as User
-    R->>C: register
-    R->>C: heartbeat (periodic)
-    U->>C: connect
-    Note over C: Player started
-    C->>R: start
-    C->>U: start
-    Note over R,U: NATS mesh formed
-    R->>C: ready
-    U->>C: ready
-    C->>R: active
-    C->>U: active
-    Note over R,U: Topics published over NATS
-    U->>C: disconnect
-    C->>R: stop
-    C->>U: stop
-    R->>C: stopped
-    U->>C: stopped
-    C->>U: disconnected
-```
+### Topics
+
+During a session, the peers exchange JSON messages on four topics:
+
+| Topic                        | Publisher | Subscribers                     | Example                                                       |
+| ---------------------------- | --------- | ------------------------------- | ------------------------------------------------------------- |
+| `robot/{robot_id}/sensor`    | Robot     | Player, User                    | `{"state": 25.5}`                                             |
+| `robot/{robot_id}/processed` | Player    | User                            | `{"state": 25.5, "status": "normal"}`                         |
+| `robot/{robot_id}/command`   | User      | Robot, Player                   | `{"command": "stop"}`                                         |
+| `robot/{robot_id}/status`    | Any peer  | All peers, including the sender | `{"source": "robot", "event": "executed", "command": "stop"}` |
+
+The Robot simulator loops through eight readings. The Player labels those below
+30 `normal` and all others `high`. The Robot executes commands through a
+JetBot-style Python API, while the Player only logs them.
 
 ### Failure handling
 
@@ -178,45 +183,6 @@ sequenceDiagram
 | Player fails to start          | The session ends and the User sees the reason   |
 | Connection or NATS server lost | The session ends and the Robot stops its motors |
 | No heartbeat for 6 seconds     | The Robot is removed from the list              |
-
-### Topics
-
-| Topic                        | Publisher | Subscribers                     | Example                                                       |
-| ---------------------------- | --------- | ------------------------------- | ------------------------------------------------------------- |
-| `robot/{robot_id}/sensor`    | Robot     | Player, User                    | `{"state": 25.5}`                                             |
-| `robot/{robot_id}/command`   | User      | Robot, Player                   | `{"command": "stop"}`                                         |
-| `robot/{robot_id}/processed` | Player    | User                            | `{"state": 25.5, "status": "normal"}`                         |
-| `robot/{robot_id}/status`    | Any peer  | All peers, including the sender | `{"source": "robot", "event": "executed", "command": "stop"}` |
-
-The simulator loops through eight readings. The Player labels readings
-below 30 `normal` and all others `high`. `THRESHOLD` sets the cutoff.
-
-## Tests and benchmarks
-
-```sh
-uv run pytest
-uv run ty check
-```
-
-The tests run real NATS servers and cover the mesh connections, message delivery,
-disconnects and failures.
-
-The latency benchmark requires a running Cloud Service and Robot, with no User
-connected:
-
-```sh
-uv run python -m benchmarks.latency
-BENCH_COMMANDS=1000 uv run python -m benchmarks.latency
-```
-
-It measures the time from publishing a `stop` command to receiving the Robot's
-`executed` status. Last run on 29 December 2026 on an Apple M2 Mac (Python
-3.12.8, NATS Server 2.15.4), with no timeouts:
-
-| Commands |  Median |     p95 |     Max |
-| -------: | ------: | ------: | ------: |
-|      100 | 0.36 ms | 0.42 ms | 0.44 ms |
-|    1,000 | 0.30 ms | 0.37 ms | 0.56 ms |
 
 ## Design decisions and assumptions
 
@@ -230,30 +196,23 @@ It measures the time from publishing a `stop` command to receiving the Robot's
   motors.
 - Several sessions can run at once, but each Robot takes one User at a time, so
   two people can't give it conflicting commands.
+- Traffic has no authentication or encryption. Everything listens on `127.0.0.1`
+  by default, and other bind addresses are only safe on a trusted network.
 
-Traffic has no authentication or encryption. Everything listens on `127.0.0.1`
-by default, and other bind addresses are only safe on a trusted network.
+## Tests
 
-## Settings
+```sh
+uv run pytest
+uv run ty check
+```
 
-| Environment variable                      | Default                     |
-| ----------------------------------------- | --------------------------- |
-| `CLOUD_BIND`, `CLOUD_PORT`                | `127.0.0.1`, `8000`         |
-| `CLOUD_URL`, `ROBOT_ID`                   | `ws://127.0.0.1:8000`, `r1` |
-| `THRESHOLD`, `SENSOR_INTERVAL`            | `30`, `1` second            |
-| `HEARTBEAT_INTERVAL`, `HEARTBEAT_TIMEOUT` | `2`, `6` seconds            |
-| `KEEPALIVE`, `RECONNECT_DELAY`            | `2` seconds                 |
-| `NATS_LOG_DIR`                            | `logs`                      |
-| `ROUTE_BIND`, `PLAYER_HOST`               | `127.0.0.1`                 |
-| `BENCH_COMMANDS`                          | `100`                       |
+The tests run real NATS servers and cover the mesh connections, message delivery,
+disconnects and failures. In the latency benchmark, a command and its reply took
+a median of 0.30 ms over 1,000 commands on an Apple M2 Mac.
 
-## Ports
+## Reference
 
-These are the first session's ports, set in `common/mesh.py`. Each session
-running alongside it uses the next free set, 10 higher.
-
-| NATS port                               | Player | Robot | User  |
-| --------------------------------------- | ------ | ----- | ----- |
-| Client (program to its own NATS server) | 14222  | 14223 | 14224 |
-| Route (NATS server to NATS server)      | 16222  | 16223 | 16224 |
-| Monitor (health checks over HTTP)       | 18222  | 18223 | 18224 |
+See [docs/reference.md](docs/reference.md) for the
+[session protocol](docs/reference.md#session-protocol),
+[settings](docs/reference.md#settings), [ports](docs/reference.md#ports) and
+[latency benchmark](docs/reference.md#latency-benchmark).
